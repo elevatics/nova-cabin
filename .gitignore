@@ -1,6 +1,10 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-asr/
+.venv-qwen-asr/
+.venv-dspy/
+benchmarks/
 .pytest_cache/
 .ruff_cache/
 .env

@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nova Cabin — Thor CUDA Streaming ASR Benchmark</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #232e42;
+      --text: #e6edf7;
+      --muted: #8ea0bc;
+      --accent: #39d0ff;
+      --green: #35d07f;
+      --amber: #f5b942;
+      --red: #f25f5c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px; line-height: 1.4;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; display: grid; gap: 16px; }
+    .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    .hdr h1 { margin: 0; font-size: 20px; letter-spacing: 0.2px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      background: var(--card); border: 1px solid var(--border); border-radius: 999px;
+      padding: 5px 12px; font-size: 12px; color: var(--muted);
+    }
+    .pill strong { color: var(--text); }
+    .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+      display: grid; gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    label { font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+    select, input[type="text"] {
+      width: 100%; background: #0d131d; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .row > * { flex: 1; min-width: 180px; }
+    button {
+      background: #1a2639; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #10374c; border-color: var(--accent); color: #d8f6ff; }
+    button.danger { background: #3b171b; border-color: var(--red); }
+    .toggle {
+      display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #0d131d;
+      border: 1px solid var(--border); border-radius: 8px; font-size: 13px; cursor: pointer;
+    }
+    .meter-track { width: 100%; height: 10px; background: #0d131d; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--green), var(--accent)); transition: width 60ms linear; }
+    .transcript-box {
+      background: #0d131d; border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 82px;
+    }
+    .partial { color: var(--amber); font-style: italic; min-height: 22px; }
+    .final { color: var(--text); font-size: 16px; font-weight: 600; margin-top: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    .scroll { overflow-x: auto; }
+    .badge-on { color: var(--green); font-weight: 700; }
+    .badge-off { color: var(--muted); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <h1>Nova Cabin — Jetson Thor Streaming ASR Benchmark</h1>
+    <div class="pills">
+      <div class="pill">Pipeline: <strong id="pipeState">connecting...</strong></div>
+      <div class="pill">VAD: <strong id="vadState">idle</strong></div>
+      <div class="pill">SmartTurn v3.2: <strong id="smartTurnP">—</strong></div>
+      <div class="pill">GPU Mem: <strong id="gpuMem">—</strong></div>
+      <div class="pill">GPU Util: <strong id="gpuUtil">—</strong></div>
+      <div class="pill">RAM Free: <strong id="ramAvail">—</strong></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Audio &amp; Model Controls</h2>
+      <div class="row">
+        <label>Microphone Input (Browser AEC/NS/AGC OFF)
+          <select id="micSelect"></select>
+        </label>
+        <label>CUDA / Local ASR Backend
+          <select id="modelSelect"></select>
+        </label>
+      </div>
+      <div class="row">
+        <label class="toggle" style="flex: 0 0 auto; min-width: 260px;">
+          <input type="checkbox" id="aicToggle" />
+          <span><strong>ai-coustics</strong> (<code>VAD_ENGINE=aic</code> + Quail VF)</span>
+        </label>
+        <div class="pill" id="aicBadge">License: checking...</div>
+      </div>
+      <div class="row">
+        <label>Reference Sentence (for live WER / CER)
+          <select id="refSelect"></select>
+        </label>
+      </div>
+      <label>Custom Reference Text (overrides dropdown when edited)
+        <input type="text" id="refInput" placeholder="Enter expected phrase for WER/CER..." />
+      </label>
+      <div class="row">
+        <button id="micBtn" class="primary">Start Live Mic</button>
+        <button id="stopTurnBtn">End Turn Now</button>
+        <label style="flex: 1;">
+          <input type="file" id="wavInput" accept=".wav,audio/wav" />
+        </label>
+        <button id="replayWavBtn">Replay WAV</button>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:4px;">
+          <span>Mic Level (16 kHz Mono PCM16)</span>
+          <span id="micRateNote">not streaming</span>
+        </div>
+        <div class="meter-track"><div class="meter-fill" id="meterFill"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Stream Transcript</h2>
+      <div class="transcript-box">
+        <div style="font-size:11px;color:var(--muted);">PARTIAL STREAM</div>
+        <div class="partial" id="partialText">—</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:8px;">FINAL TRANSCRIPT</div>
+        <div class="final" id="finalText">—</div>
+      </div>
+      <div class="row">
+        <button id="exportJsonBtn">Download JSON</button>
+        <button id="exportCsvBtn">Download CSV</button>
+        <button id="clearBtn" class="danger">Clear Session Table</button>
+      </div>
+      <div style="font-size:12px;color:var(--muted);" id="sessionPath">Results auto-saved to benchmarks/asr/*.jsonl</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Aggregate Summary (Model × ai-coustics)</h2>
+    <div class="scroll">
+      <table id="summaryTable">
+        <thead>
+          <tr>
+            <th>Model</th><th>Runtime</th><th>ai-coustics</th><th>Turns</th>
+            <th>Avg 1st Partial</th><th>Avg Final (ms)</th><th>Avg E2E (ms)</th>
+            <th>Avg RTFx</th><th>Avg WER</th><th>Avg CER</th><th>Max GPU MB</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Per-Turn Measurements</h2>
+    <div class="scroll">
+      <table id="turnsTable">
+        <thead>
+          <tr>
+            <th>#</th><th>Src</th><th>Model</th><th>ai-coustics</th><th>SmartTurn</th>
+            <th>Audio (s)</th><th>1st Partial</th><th>Final (ms)</th><th>E2E (ms)</th>
+            <th>RTFx</th><th>WER</th><th>CER</th><th>GPU MB</th><th>Transcript</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+let ws = null;
+let audioCtx = null;
+let mediaStream = null;
+let srcNode = null;
+let workletNode = null;
+let scriptNode = null;
+let gainNode = null;
+let streaming = false;
+let txFrames = 0;
+
+const $ = (id) => document.getElementById(id);
+
+const WORKLET_CODE = `
+class Pcm16Downsampler extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ratio = sampleRate / 16000;
+    this.pos = 0;
+    this.out = new Int16Array(320);
+    this.outIdx = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0]?.[0];
+    if (!ch || !ch.length) return true;
+    while (this.pos < ch.length) {
+      const idx = Math.floor(this.pos);
+      const s = Math.max(-1, Math.min(1, ch[idx]));
+      this.out[this.outIdx++] = s < 0 ? s * 32768 : s * 32767;
+      if (this.outIdx === 320) {
+        this.port.postMessage(this.out.buffer.slice(0), []);
+        this.outIdx = 0;
+      }
+      this.pos += this.ratio;
+    }
+    this.pos -= ch.length;
+    return true;
+  }
+}
+registerProcessor("pcm16-downsampler", Pcm16Downsampler);
+`;
+
+async function refreshMics() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("micRateNote").style.color = "#f87171";
+    $("micRateNote").textContent = "Mic API unavailable in this browser context — try http://localhost:8765 instead of 127.0.0.1 and allow microphone permission.";
+    return;
+  }
+  try {
+    const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+    probe.getTracks().forEach((t) => t.stop());
+  } catch (_) {}
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  const sel = $("micSelect");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const d of devs.filter((x) => x.kind === "audioinput")) {
+    const opt = document.createElement("option");
+    opt.value = d.deviceId;
+    opt.textContent = d.label || `Mic (${d.deviceId.slice(0, 8)})`;
+    if (opt.textContent.toLowerCase().includes("sennheiser")) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function fmt(v, suffix = "") {
+  return v === null || v === undefined ? "—" : `${v}${suffix}`;
+}
+
+function renderSummary(rows) {
+  const tb = $("summaryTable").querySelector("tbody");
+  tb.innerHTML = "";
+  for (const r of rows || []) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><strong>${r.model_id}</strong></td>
+      <td>${r.runtime}</td>
+      <td class="${r.aic_enabled ? "badge-on" : "badge-off"}">${r.aic_enabled ? "ON" : "OFF"}</td>
+      <td>${r.turns}</td>
+      <td>${fmt(r.avg_first_partial_ms, " ms")}</td>
+      <td>${fmt(r.avg_final_latency_ms, " ms")}</td>
+      <td>${fmt(r.avg_e2e_turn_ms, " ms")}</td>
+      <td>${fmt(r.avg_rtfx, "x")}</td>
+      <td>${r.avg_wer != null ? (r.avg_wer * 100).toFixed(1) + "%" : "—"}</td>
+      <td>${r.avg_cer != null ? (r.avg_cer * 100).toFixed(1) + "%" : "—"}</td>
+      <td>${fmt(r.max_gpu_mem_mb, " MB")}</td>
+    `;
+    tb.appendChild(tr);
+  }
+}
+
+function renderTurns(rows) {
+  const tb = $("turnsTable").querySelector("tbody");
+  tb.innerHTML = "";
+  for (const r of [...(rows || [])].reverse()) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${r.turn_id}</td>
+      <td>${r.source}</td>
+      <td>${r.model_id}</td>
+      <td class="${r.aic_enabled ? "badge-on" : "badge-off"}">${r.aic_enabled ? "ON" : "OFF"}</td>
+      <td>${r.smart_turn_p != null ? r.smart_turn_p.toFixed(2) : "—"}</td>
+      <td>${fmt(r.audio_s)}</td>
+      <td>${fmt(r.first_partial_ms, " ms")}</td>
+      <td>${fmt(r.final_latency_ms, " ms")}</td>
+      <td>${fmt(r.e2e_turn_ms, " ms")}</td>
+      <td>${fmt(r.rtfx, "x")}</td>
+      <td>${r.wer != null ? (r.wer * 100).toFixed(1) + "%" : "—"}</td>
+      <td>${r.cer != null ? (r.cer * 100).toFixed(1) + "%" : "—"}</td>
+      <td>${fmt(r.gpu_mem_mb)}</td>
+      <td>${(r.transcript || "").replace(/</g, "&lt;")}</td>
+    `;
+    tb.appendChild(tr);
+  }
+}
+
+function updateTelemetry(t) {
+  if (!t) return;
+  $("gpuMem").textContent = t.gpu_mem_mb != null ? `${t.gpu_mem_mb} MB` : "—";
+  $("gpuUtil").textContent = t.gpu_util_pct != null ? `${t.gpu_util_pct}%` : "—";
+  $("ramAvail").textContent = t.ram_avail_gb != null ? `${t.ram_avail_gb} GiB` : "—";
+}
+
+function connectWS() {
+  ws = new WebSocket(`${wsProto}//${location.host}/ws/asr`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { $("pipeState").textContent = "connected"; };
+  ws.onclose = () => { $("pipeState").textContent = "disconnected"; setTimeout(connectWS, 1500); };
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "hello") {
+      const ms = $("modelSelect");
+      ms.innerHTML = "";
+      for (const m of msg.models) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.label;
+        if (m.id === msg.model_id) opt.selected = true;
+        ms.appendChild(opt);
+      }
+      const rs = $("refSelect");
+      rs.innerHTML = "";
+      for (const r of msg.references) {
+        const opt = document.createElement("option");
+        opt.value = r.text;
+        opt.textContent = `[${r.category}] ${r.text}`;
+        rs.appendChild(opt);
+      }
+      $("refInput").value = msg.reference_text || msg.references[0]?.text || "";
+      $("aicToggle").checked = Boolean(msg.aic_enabled);
+      $("aicBadge").textContent = msg.aic_license_present ? "AIC License: active" : "AIC License: unset (Silero active)";
+      renderTurns(msg.turns);
+      renderSummary(msg.summary);
+      updateTelemetry(msg.telemetry);
+    } else if (msg.type === "status") {
+      $("pipeState").textContent = `${msg.state} (${msg.model_id})`;
+      $("aicBadge").textContent = msg.aic_license_present
+        ? (msg.aic_enabled ? "AIC: ON (Quail VF)" : "AIC: OFF (Silero)")
+        : "AIC License: unset (Silero fallback)";
+      updateTelemetry(msg.telemetry);
+    } else if (msg.type === "meter") {
+      if (!streaming) $("meterFill").style.width = `${Math.round(msg.rms * 100)}%`;
+    } else if (msg.type === "vad") {
+      $("vadState").textContent = msg.speaking ? "SPEAKING" : "idle";
+      if (msg.smart_turn_p != null) $("smartTurnP").textContent = msg.smart_turn_p.toFixed(2);
+    } else if (msg.type === "smart_turn") {
+      $("smartTurnP").textContent = msg.probability.toFixed(2);
+    } else if (msg.type === "partial") {
+      $("partialText").textContent = msg.text || "—";
+    } else if (msg.type === "turn") {
+      $("partialText").textContent = "—";
+      $("finalText").textContent = msg.record.transcript || "(empty)";
+      if (msg.record.smart_turn_p != null) $("smartTurnP").textContent = msg.record.smart_turn_p.toFixed(2);
+      const tb = $("turnsTable").querySelector("tbody");
+      const all = [];
+      // Re-fetch full turns on turn update or prepend
+      fetch("/api/results").then((r) => r.json()).then((d) => {
+        renderTurns(d.turns);
+        renderSummary(d.summary);
+        updateTelemetry(d.telemetry);
+      });
+    } else if (msg.type === "cleared") {
+      renderTurns([]);
+      renderSummary([]);
+    }
+  };
+}
+
+function sendConfig() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    type: "configure",
+    model_id: $("modelSelect").value,
+    aic_enabled: $("aicToggle").checked,
+    reference_text: $("refInput").value,
+  }));
+}
+
+function handlePcmChunk(buf) {
+  const pcm = new Int16Array(buf);
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const s = pcm[i] / 32768.0;
+    sum += s * s;
+  }
+  const rms = pcm.length ? Math.sqrt(sum / pcm.length) : 0;
+  $("meterFill").style.width = `${Math.min(100, Math.round(rms * 500))}%`;
+  const wsReady = Boolean(ws && ws.readyState === WebSocket.OPEN);
+  if (wsReady) {
+    ws.send(buf);
+    txFrames++;
+  }
+  if (audioCtx && (txFrames === 1 || txFrames % 10 === 0)) {
+    $("micRateNote").textContent = wsReady
+      ? `streaming (${audioCtx.sampleRate} Hz -> 16 kHz PCM16 | sent ${txFrames} frames)`
+      : `capturing (${audioCtx.sampleRate} Hz -> 16 kHz PCM16 | ws pending)`;
+  }
+}
+
+async function stopMic() {
+  streaming = false;
+  $("micBtn").textContent = "Start Live Mic";
+  if (srcNode) { try { srcNode.disconnect(); } catch (_) {} }
+  if (workletNode) { try { workletNode.disconnect(); } catch (_) {} }
+  if (scriptNode) { try { scriptNode.disconnect(); } catch (_) {} }
+  if (gainNode) { try { gainNode.disconnect(); } catch (_) {} }
+  if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+  if (audioCtx) { try { await audioCtx.close(); } catch (_) {} }
+  srcNode = workletNode = scriptNode = gainNode = mediaStream = audioCtx = null;
+  $("meterFill").style.width = "0%";
+}
+
+async function toggleMic() {
+  if (streaming) {
+    await stopMic();
+    $("micRateNote").style.color = "";
+    $("micRateNote").textContent = "stopped";
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("micRateNote").style.color = "#f87171";
+    $("micRateNote").textContent = "Mic API unavailable in this browser context — try http://localhost:8765 instead of 127.0.0.1 and allow microphone permission.";
+    return;
+  }
+  try {
+    $("micRateNote").style.color = "";
+    $("micRateNote").textContent = "requesting microphone...";
+    const deviceId = $("micSelect").value;
+    const constraints = {
+      audio: {
+        deviceId: deviceId ? { ideal: deviceId } : undefined,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    };
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      if (err && err.name === "OverconstrainedError") {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } else {
+        throw err;
+      }
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new Ctx();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    srcNode = audioCtx.createMediaStreamSource(mediaStream);
+    gainNode = audioCtx.createGain();
+    gainNode.gain.value = 0;
+
+    let usedFallback = false;
+    if (audioCtx.audioWorklet) {
+      const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
+      try {
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+        workletNode.port.onmessage = (e) => handlePcmChunk(e.data);
+        srcNode.connect(workletNode);
+        workletNode.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+      } catch (workletErr) {
+        usedFallback = true;
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    } else {
+      usedFallback = true;
+    }
+
+    if (usedFallback) {
+      scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      const ratio = audioCtx.sampleRate / 16000;
+      let pos = 0;
+      const out = new Int16Array(320);
+      let outIdx = 0;
+      scriptNode.onaudioprocess = (e) => {
+        const ch = e.inputBuffer.getChannelData(0);
+        if (!ch || !ch.length) return;
+        while (pos < ch.length) {
+          const idx = Math.floor(pos);
+          const s = Math.max(-1, Math.min(1, ch[idx]));
+          out[outIdx++] = s < 0 ? s * 32768 : s * 32767;
+          if (outIdx === 320) {
+            handlePcmChunk(out.buffer.slice(0));
+            outIdx = 0;
+          }
+          pos += ratio;
+        }
+        pos -= ch.length;
+      };
+      srcNode.connect(scriptNode);
+      scriptNode.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+    }
+
+    txFrames = 0;
+    streaming = true;
+    $("micBtn").textContent = "Stop Live Mic";
+    $("micRateNote").textContent = `streaming (${audioCtx.sampleRate} Hz -> 16 kHz PCM16 | starting...)`;
+  } catch (err) {
+    await stopMic();
+    $("micRateNote").style.color = "#f87171";
+    const msg = err && (err.name || err.message) ? `${err.name ? err.name + ": " : ""}${err.message || ""}` : String(err);
+    $("micRateNote").textContent = `Mic error: ${msg}`;
+  }
+}
+
+$("modelSelect").onchange = sendConfig;
+$("aicToggle").onchange = sendConfig;
+$("refSelect").onchange = () => { $("refInput").value = $("refSelect").value; sendConfig(); };
+$("refInput").onchange = sendConfig;
+$("micBtn").onclick = toggleMic;
+$("stopTurnBtn").onclick = () => ws && ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop_turn" }));
+$("clearBtn").onclick = () => ws && ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "clear_results" }));
+$("exportJsonBtn").onclick = () => { location.href = "/api/export.json"; };
+$("exportCsvBtn").onclick = () => { location.href = "/api/export.csv"; };
+$("replayWavBtn").onclick = async () => {
+  const f = $("wavInput").files?.[0];
+  if (!f || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+  ws.send(JSON.stringify({ type: "replay_wav", filename: f.name, wav_b64: btoa(bin) }));
+};
+
+refreshMics();
+connectWS();
+</script>
+</body>
+</html>

@@ -18,8 +18,18 @@ from pipecat.processors.frame_processor import FrameProcessor
 
 from ..config import Settings
 from ..providers.wake import WakeMatcher, split_phrases
-from .enhance import DEFAULT_ENHANCE_MODEL_ID, QUAIL_MODEL_ID, AICEnhanceProcessor, QuailEnhancer
-from .vad import EnhancedVADAnalyzer, FrontendVADProcessor, ResettableAICVADAnalyzer, SileroOnnxVADAnalyzer
+from .enhance import (
+    DEFAULT_ENHANCE_MODEL_ID,
+    QUAIL_MODEL_ID,
+    AICEnhanceProcessor,
+    QuailEnhancer,
+)
+from .vad import (
+    EnhancedVADAnalyzer,
+    FrontendVADProcessor,
+    ResettableAICVADAnalyzer,
+    SileroOnnxVADAnalyzer,
+)
 from .wake_gate import WakeGate
 
 log = logging.getLogger("pipeline.frontend")
@@ -28,6 +38,39 @@ AIC_VAD_MODEL_ID = "vad-vf-2.1-s-16khz"
 AIC_TYTO_MODEL_ID = "tyto-1.2-l-16khz"
 WAKE_FOLLOWUP_S = 8.0
 DEFAULT_MODEL_DIR = Path.home() / ".cache" / "CabinAssistant" / "aic-models"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off", "none", ""})
+
+
+def _is_vad_enhance_on(raw: str) -> bool:
+    val = (raw or "").strip().lower()
+    return val in _TRUTHY or val == "quail-vf-s"
+
+
+def _resolve_aic_enhance_model(settings: Settings) -> str:
+    raw = settings.get("AIC_ENHANCE_MODEL", DEFAULT_ENHANCE_MODEL_ID).strip()
+    if raw.lower() in _FALSY:
+        return ""
+    return raw
+
+
+def aic_config_summary(settings: Settings) -> dict[str, object]:
+    """Effective ``ai-coustics`` toggle state resolved from ``Settings``."""
+    engine = settings.get("VAD_ENGINE", "auto").strip().lower() or "auto"
+    license_key = settings.get("AIC_SDK_LICENSE").strip()
+    vad_enhance = _is_vad_enhance_on(settings.get("VAD_ENHANCE", "off"))
+    enhance_model = _resolve_aic_enhance_model(settings)
+    aic_vad_active = bool(license_key) and (engine == "aic" or engine == "auto")
+    aic_enhance_active = bool(license_key) and bool(enhance_model)
+    return {
+        "vad_engine": engine,
+        "vad_enhance": vad_enhance,
+        "aic_enhance_model": enhance_model or "off",
+        "aic_vad_active": aic_vad_active,
+        "aic_enhance_active": aic_enhance_active,
+        "aic_enabled": aic_vad_active or aic_enhance_active or (bool(license_key) and vad_enhance),
+        "aic_license_present": bool(license_key),
+    }
 
 
 @dataclass
@@ -79,7 +122,7 @@ def build_vad_analyzer(settings: Settings) -> VADAnalyzer:
         except Exception as exc:  # noqa: BLE001
             log.warning("ai-coustics VAD unavailable (%s); falling back to Silero", exc)
     silero = SileroOnnxVADAnalyzer(params=params)
-    if settings.get("VAD_ENHANCE", "off").lower() != "quail-vf-s":
+    if not _is_vad_enhance_on(settings.get("VAD_ENHANCE", "off")):
         return silero
     if not license_key:
         log.warning("AIC_SDK_LICENSE is not set; the VAD runs on raw audio")
@@ -110,9 +153,9 @@ def build_frontend(
     front = Frontend(before_stt=[FrontendVADProcessor(vad_analyzer=vad)])
     license_key = settings.get("AIC_SDK_LICENSE")
     model_dir = Path(settings.get("AIC_MODEL_DIR") or DEFAULT_MODEL_DIR).expanduser()
-    enhance_model = settings.get("AIC_ENHANCE_MODEL", DEFAULT_ENHANCE_MODEL_ID).strip()
+    enhance_model = _resolve_aic_enhance_model(settings)
     level = _enhancement_level(settings, enhance_model)
-    if license_key and enhance_model and enhance_model.lower() != "off":
+    if license_key and enhance_model:
         front.pre_stt_enhance.append(
             AICEnhanceProcessor(
                 license_key=license_key,
@@ -124,7 +167,7 @@ def build_frontend(
     log.info(
         "frontend audio: vad=%s min_vol=%.2f enhance=%s level=%s",
         type(vad).__name__, getattr(getattr(vad, "_params", None), "min_volume", 0.0),
-        enhance_model if (license_key and enhance_model and enhance_model.lower() != "off") else "off",
+        enhance_model if (license_key and enhance_model) else "off",
         level,
     )
     if license_key and on_tyto_window is not None and settings.flag("AIC_TYTO_ENABLED", True):

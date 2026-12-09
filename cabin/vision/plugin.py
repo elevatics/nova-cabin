@@ -4,10 +4,12 @@ from __future__ import annotations
 import logging
 import os
 
+import httpx
+
 from .camera import Camera
 from .dms import DmsLoop, HailoDmsModels
 from .face_track import HailoFaceTracker
-from .vlm import DEFAULT_IDLE_S, QUESTIONS, HailoVlm
+from .vlm import DEFAULT_IDLE_S, QUESTIONS, make_vlm
 
 log = logging.getLogger("vision")
 
@@ -65,8 +67,8 @@ def install(engine) -> None:
     def speed_kmh() -> float:
         return float(getattr(getattr(engine, "vehicle", None), "speed_mps", 0.0) or 0.0) * 3.6
 
-    vlm = HailoVlm(
-        model=_cfg_str(engine, "HAILO_VLM", "qwen3-vl"),
+    vlm = make_vlm(
+        engine.cfg,
         bus=events,
         speed_kmh=speed_kmh,
         idle_s=_cfg_float(engine, "VLM_IDLE_S", DEFAULT_IDLE_S),
@@ -90,7 +92,7 @@ def install(engine) -> None:
                 return {"error": "no camera frame available"}, None, None
             try:
                 label = await vlm.ask(frame, question_id, free_text=question)
-            except (ValueError, FileNotFoundError, ImportError, RuntimeError, TimeoutError) as exc:
+            except (ValueError, FileNotFoundError, ImportError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
                 return {"error": str(exc)}, None, None
             return {"question_id": question_id, "label": label}, None, None
 

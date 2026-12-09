@@ -1,6 +1,7 @@
 """Automotive guard, taint, unknown-sentinel, and Policy-as-Code middleware for Deep Agents."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -181,6 +182,75 @@ class NovaObligationMiddleware(AgentMiddleware):
         return self._apply(state)
 
 
+def make_stuck_loop_middleware(max_repeats: int = 3):
+    """Build ``@wrap_tool_call`` middleware breaking repeated identical calls or identical tool errors."""
+    limit = max(2, int(max_repeats))
+    last_call_sig: tuple[str, str] | None = None
+    call_repeats = 0
+    last_err_sig: tuple[str, str] | None = None
+    err_repeats = 0
+
+    @wrap_tool_call
+    async def nova_stuck_loop_breaker(request, handler):
+        nonlocal last_call_sig, call_repeats, last_err_sig, err_repeats
+        call = getattr(request, "tool_call", None) or {}
+        tool_name = str(call.get("name") or getattr(request, "name", "") or "")
+        args = dict(call.get("args") or {})
+        call_id = call.get("id") or tool_name
+        args_hash = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+        call_sig = (tool_name, args_hash)
+
+        if call_sig == last_call_sig:
+            call_repeats += 1
+        else:
+            last_call_sig = call_sig
+            call_repeats = 1
+
+        if call_repeats >= limit:
+            log.warning("stuck-loop breaker triggered on repeated call %s (%dx)", tool_name, call_repeats)
+            return ToolMessage(
+                content=(
+                    f"STUCK_LOOP_BREAKER: Repeated identical call to {tool_name} ({limit}x). "
+                    "Stop retrying the same arguments; reflect, use a different tool/approach, "
+                    "or give the driver a concise answer explaining what failed."
+                ),
+                tool_call_id=call_id,
+                name=tool_name,
+                status="error",
+            )
+
+        result = await handler(request)
+        if not isinstance(result, ToolMessage):
+            return result
+
+        raw_text = _content_text(result)
+        is_err = getattr(result, "status", None) == "error" or raw_text.startswith(("ERROR:", "BLOCKED:"))
+        if is_err:
+            err_sig = (tool_name, raw_text[:120].strip())
+            if err_sig == last_err_sig:
+                err_repeats += 1
+            else:
+                last_err_sig = err_sig
+                err_repeats = 1
+            if err_repeats >= limit:
+                log.warning("stuck-loop breaker triggered on repeated error %s (%dx)", tool_name, err_repeats)
+                return ToolMessage(
+                    content=(
+                        f"STUCK_LOOP_BREAKER: Repeated identical error from {tool_name} ({limit}x): "
+                        f"{raw_text[:120]}. Stop retrying and switch approach or explain the issue concisely."
+                    ),
+                    tool_call_id=result.tool_call_id,
+                    name=result.name,
+                    status="error",
+                )
+        else:
+            last_err_sig = None
+            err_repeats = 0
+        return result
+
+    return nova_stuck_loop_breaker
+
+
 def build_middleware(
     cfg,
     guard: Guard,
@@ -198,6 +268,7 @@ def build_middleware(
     mw: list = [
         make_guard_middleware(guard, obligations, outcomes, typesafe=typesafe),
         NovaObligationMiddleware(obligations),
+        make_stuck_loop_middleware(),
     ]
     if ledger is not None:
         mw.append(BudgetStop(ledger))

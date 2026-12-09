@@ -534,12 +534,11 @@ class Engine:
             log.info("software echo cancellation is active; listening stays on the legacy path")
             return
         from .pipeline.listener import build_listener
-        from .providers.stt_parakeet import ParakeetSTT
         stt = getattr(self, "stt", None)
-        local = stt if isinstance(stt, ParakeetSTT) else None
+        local_fn = getattr(stt, "transcribe_sync", None)
         orch = getattr(self, "orchestrator", None)
         on_tyto = orch.events.publish_tyto if orch is not None else None
-        listener = build_listener(self.cfg, self, fallback=local.transcribe_sync if local else None,
+        listener = build_listener(self.cfg, self, fallback=local_fn if callable(local_fn) else None,
                                   on_failure=self._listener_failed, on_turn_audio=self._setup_speaker_tag(),
                                   on_tyto_window=on_tyto)
         if listener is None or not await listener.start():

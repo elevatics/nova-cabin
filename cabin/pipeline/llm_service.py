@@ -42,7 +42,8 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openrouter.llm import OpenRouterLLMService
 
 from ..config import Settings
-from ..guard import get_redactor, pii_enabled
+from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
+from ..think_filter import ThinkStripper
 
 log = logging.getLogger("pipeline.llm")
 
@@ -172,13 +173,15 @@ class CabinLLMMixin:
 
     def __init__(self, *args, system: SystemFactory | None = None, on_error: ErrorHook | None = None,
                  send_usage: bool = True, health_bus=None, model_source: Callable[[], str | None] | None = None,
-                 **kwargs) -> None:
+                 bypass_pii: bool = False, strip_think: bool = False, **kwargs) -> None:
         self._system_factory = system
         self._model_source = model_source
         self.on_error = on_error
         self.health_bus = health_bus  # bus that gets ``runtime.health`` when another model answers
         self._served_reported = False
         self.send_usage = send_usage
+        self._bypass_pii = bypass_pii
+        self._strip_think = strip_think
         self.usage_cost = 0.0
         self.inference_count = 0
         self.tool_cap: int | None = None
@@ -187,6 +190,7 @@ class CabinLLMMixin:
         self.tools_ran: Callable[[], bool] | None = None
         self._round_called = False
         self._restore_text = None
+        self._think_stripper = None
         super().__init__(*args, **kwargs)
 
     def create_client(self, *args, **kwargs):
@@ -212,7 +216,7 @@ class CabinLLMMixin:
             else:
                 messages.insert(0, system)
             params["messages"] = messages
-        if params.get("messages"):
+        if params.get("messages") and not self._bypass_pii:
             params["messages"] = get_redactor().redact_messages(list(params["messages"]))
         return params
 
@@ -239,24 +243,39 @@ class CabinLLMMixin:
             return                                                   # a call the cut round had only begun
         if function_calls:
             self._round_called = True
-            red = get_redactor()
-            function_calls = [dataclasses.replace(c, arguments=red.restore_obj(c.arguments)) for c in function_calls]
+            if not self._bypass_pii:
+                red = get_redactor()
+                function_calls = [dataclasses.replace(c, arguments=red.restore_obj(c.arguments)) for c in function_calls]
         await super().run_function_calls(function_calls)
 
     async def push_frame(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if isinstance(frame, LLMFullResponseStartFrame):
             self._round_called = False
             frame.after_tools = bool(self.tools_ran()) if self.tools_ran is not None else False
-            self._restore_text = get_redactor().stream_restorer()
+            self._think_stripper = ThinkStripper() if self._strip_think else None
+            self._restore_text = None if self._bypass_pii else get_redactor().stream_restorer()
         elif isinstance(frame, LLMTextFrame):
-            if self._restore_text is None:
-                self._restore_text = get_redactor().stream_restorer()
-            frame.text = self._restore_text(frame.text)
-            if not frame.text:
-                return
+            text = frame.text
+            if self._strip_think:
+                if self._think_stripper is None:
+                    self._think_stripper = ThinkStripper()
+                text = self._think_stripper(text)
+                if not text:
+                    return
+            if not self._bypass_pii:
+                if self._restore_text is None:
+                    self._restore_text = get_redactor().stream_restorer()
+                text = self._restore_text(text)
+                if not text:
+                    return
+            frame.text = text
         elif isinstance(frame, LLMFullResponseEndFrame):
-            tail = self._restore_text.flush() if self._restore_text is not None else ""
-            self._restore_text = None
+            tail = self._think_stripper.flush() if self._think_stripper is not None else ""
+            self._think_stripper = None
+            if not self._bypass_pii:
+                if self._restore_text is not None:
+                    tail = (self._restore_text(tail) if tail else "") + self._restore_text.flush()
+                self._restore_text = None
             if tail:
                 await super().push_frame(LLMTextFrame(text=tail), direction)
             frame.had_tool_calls = self._round_called
@@ -327,6 +346,40 @@ class CabinOpenRouterLLMService(CabinLLMMixin, OpenRouterLLMService):
         return params
 
 
+class CabinOllamaLLMService(CabinLLMMixin, OpenAILLMService):
+    """Local/LAN Ollama via OpenAI-compatible ``/v1/chat/completions`` with ``keep_alive`` and ``think`` control."""
+
+    def __init__(self, *args, keep_alive: int | str | None = -1, think: bool | str = False,
+                 num_ctx: int | None = None, **kwargs) -> None:
+        self.keep_alive = keep_alive
+        self.think = think
+        self.num_ctx = num_ctx
+        super().__init__(*args, **kwargs)
+
+    def build_chat_completion_params(self, params_from_context) -> dict:
+        params = super().build_chat_completion_params(params_from_context)
+        body = dict(params.get("extra_body") or {})
+        changed = False
+        if self.keep_alive is not None and "keep_alive" not in body:
+            body["keep_alive"] = self.keep_alive
+            changed = True
+        if "reasoning_effort" not in params and "reasoning_effort" not in body:
+            if self.think is False:
+                body["reasoning_effort"] = "none"
+                changed = True
+            elif isinstance(self.think, str) and self.think:
+                body["reasoning_effort"] = self.think
+                changed = True
+        if self.num_ctx and self.num_ctx > 0:
+            opts = dict(body.get("options") or {})
+            opts.setdefault("num_ctx", self.num_ctx)
+            body["options"] = opts
+            changed = True
+        if changed:
+            params["extra_body"] = body
+        return params
+
+
 def _groq():
     from pipecat.services.groq.llm import GroqLLMService
     return type("CabinGroqLLMService", (CabinLLMMixin, GroqLLMService), {})
@@ -372,6 +425,17 @@ def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_e
         cls = _groq()
     elif provider == "xai":
         cls = _xai()
+    elif provider == "ollama":
+        cls = CabinOllamaLLMService
+        think = conf.get("think", False)
+        kwargs["keep_alive"] = conf.get("keep_alive", -1)
+        kwargs["think"] = think
+        num_ctx = int(cfg.num("OLLAMA_NUM_CTX", 0))
+        if num_ctx > 0:
+            kwargs["num_ctx"] = num_ctx
+        kwargs["bypass_pii"] = bypass_pii_for_endpoint(provider, conf["base_url"])
+        kwargs["strip_think"] = think is not True
+        kwargs["send_usage"] = True
     else:
         raise NotImplementedError(f"LLM_PIPELINE=pipecat does not drive {provider!r} yet")
     kwargs["base_url"] = conf["base_url"]
@@ -386,5 +450,5 @@ def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_e
     return cls(**kwargs)
 
 
-__all__ = ["CabinLLMMixin", "CabinLLMService", "CabinOpenRouterLLMService", "make_llm_service",
-           "normalise_tool_calls", "rejects_stream_options"]
+__all__ = ["CabinLLMMixin", "CabinLLMService", "CabinOllamaLLMService", "CabinOpenRouterLLMService",
+           "make_llm_service", "normalise_tool_calls", "rejects_stream_options"]

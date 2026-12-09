@@ -6,11 +6,14 @@ falls back to the local score when TypeSafe is missing or down. ``wrap_untrusted
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from ..dspy_modules import load_compiled_instructions
 from ..typesafe import TypeSafeError, noul
 
 log = logging.getLogger("guard.firewall")
@@ -294,31 +297,111 @@ async def _jev(text: str, ts) -> tuple[float, float]:
     return _prob(ans.get("injection")), _prob(ans.get("phishing"))
 
 
+def _dspy_firewall_classify_sync(
+    text: str,
+    sender: str,
+    *,
+    instructions: str,
+    cfg,
+) -> tuple[float, float]:
+    """Run local Ollama firewall classification with compiled DSPy instructions; (0, 0) on error."""
+    model = (
+        str(cfg.get("OLLAMA_FIREWALL_MODEL", "") or "").strip()
+        or str(cfg.get("OLLAMA_VLM_MODEL", "") or "").strip()
+        or "gemma4:e4b"
+    )
+    base = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else "http://127.0.0.1:11434"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {
+                "role": "user",
+                "content": (
+                    f"Untrusted Text: {text}\n"
+                    f"Source Tool: external\n"
+                    f"Sender: {sender}\n"
+                    'Respond ONLY with JSON containing boolean "is_injection" and "is_phishing".'
+                ),
+            },
+        ],
+        "stream": False,
+        "temperature": 0.0,
+        "max_tokens": 192,
+        "reasoning_effort": "none",
+    }
+    req = urllib.request.Request(
+        f"{base.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        m = re.search(r"\{[\s\S]*\}", content)
+        if not m:
+            return 0.0, 0.0
+        parsed = json.loads(m.group(0))
+        return (0.95 if bool(parsed.get("is_injection")) else 0.0, 0.95 if bool(parsed.get("is_phishing")) else 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("DSPy firewall classify skipped: %s", exc)
+        return 0.0, 0.0
+
+
+async def _dspy_firewall_classify(text: str, sender: str, *, instructions: str, cfg) -> tuple[float, float]:
+    return await asyncio.to_thread(_dspy_firewall_classify_sync, text, sender, instructions=instructions, cfg=cfg)
+
+
 async def assess(
     texts: list[str],
     ts,
     *,
     senders: list[str] | None = None,
     displays: list[str] | None = None,
+    cfg=None,
+    dspy_classifier=None,
 ) -> list[Flags]:
-    """``max(local, Jev)`` per text; the local score alone when TypeSafe is absent or fails."""
+    """``max(local, Jev, DSPy)`` per text; deterministic ``scan_local`` always sets the floor."""
     snd = senders or [""] * len(texts)
     dsp = displays or [""] * len(texts)
     local = [scan_local(t, s, d) for t, s, d in zip(texts, snd, dsp, strict=True)]
-    if ts is None or not getattr(ts, "available", False):
-        return local
-    jev_inputs = [
-        f"From: {d} <{s}>\n{t}" if s else t
-        for t, s, d in zip(texts, snd, dsp, strict=True)
-    ]
-    jev = await asyncio.gather(*(_jev(t, ts) for t in jev_inputs))
+
+    if ts is not None and getattr(ts, "available", False):
+        jev_inputs = [
+            f"From: {d} <{s}>\n{t}" if s else t
+            for t, s, d in zip(texts, snd, dsp, strict=True)
+        ]
+        jev = await asyncio.gather(*(_jev(t, ts) for t in jev_inputs))
+    else:
+        jev = [(0.0, 0.0)] * len(texts)
+
+    dspy_scores: list[tuple[float, float]] = [(0.0, 0.0)] * len(texts)
+    instructions = load_compiled_instructions("firewall_decision")
+    if dspy_classifier is not None:
+        raw = await asyncio.gather(*(dspy_classifier(t, s, instructions) for t, s in zip(texts, snd, strict=True)))
+        dspy_scores = [(float(a), float(b)) for a, b in raw]
+    elif (
+        cfg is not None
+        and instructions
+        and (str(cfg.get("LLM_PROVIDER", "")).lower() == "ollama" or str(cfg.get("OLLAMA_FIREWALL_MODEL", "")))
+        and (not hasattr(cfg, "flag") or cfg.flag("DSPY_FIREWALL_ENABLED", True))
+    ):
+        dspy_scores = list(
+            await asyncio.gather(*(_dspy_firewall_classify(t, s, instructions=instructions, cfg=cfg) for t, s in zip(texts, snd, strict=True)))
+        )
+
     out = []
-    for loc, (ji, jp) in zip(local, jev, strict=True):
+    for loc, (ji, jp), (di, dp) in zip(local, jev, dspy_scores, strict=True):
         eff_jp = jp
         if loc.injection == 0.0 and loc.phishing < FLAG_AT and "first_party_transactional" in loc.reasons and jp < 0.85:
             eff_jp = 0.0
-        reasons = loc.reasons + (("jev",) if max(ji, eff_jp) >= FLAG_AT else ())
-        out.append(Flags(max(loc.injection, ji), max(loc.phishing, eff_jp), reasons))
+        reasons = loc.reasons
+        if max(ji, eff_jp) >= FLAG_AT:
+            reasons = (*reasons, "jev")
+        if max(di, dp) >= FLAG_AT:
+            reasons = (*reasons, "dspy_firewall")
+        out.append(Flags(max(loc.injection, ji, di), max(loc.phishing, eff_jp, dp), reasons))
     return out
 
 

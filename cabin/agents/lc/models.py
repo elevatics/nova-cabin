@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 
 from ...config import Settings
-from ...guard import get_redactor, pii_enabled
+from ...guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
 
 Role = Literal[
     "planner",
@@ -102,6 +102,68 @@ def redacting(cls):
 
 
 _DEEP_ROLES = frozenset({"coordinator", "subagent", "research"})
+_OLLAMA_DEEP_ROLES = frozenset({"coordinator", "research", "writer", "verifier", "planner"})
+_OLLAMA_DEEP_MODEL = "qwen4:latest"
+_OLLAMA_FAST_MODEL = "gemma4:e4b"
+_OLLAMA_EMBED_MODEL = "embeddinggemma-2:latest"
+
+
+def _ollama_chat_model(cfg: Settings, conf: dict, role: Role, model: str, override: str):
+    native_base = conf.get("ollama_base_url") or cfg.ollama_base_url()
+    bypass_pii = bypass_pii_for_endpoint("ollama", native_base)
+    is_deep = role in _OLLAMA_DEEP_ROLES
+    if not override and role != "fallback":
+        model = _OLLAMA_DEEP_MODEL if is_deep else _OLLAMA_FAST_MODEL
+    think = cfg.ollama_think("DEEP_THINK", default=True) if is_deep else cfg.ollama_think("OLLAMA_THINK", default=False)
+    try:
+        from langchain_ollama import ChatOllama
+    except ImportError:
+        ChatOllama = None
+    if ChatOllama is not None:
+        fields = getattr(ChatOllama, "model_fields", {})
+        kwargs: dict = {"model": model, "base_url": native_base}
+        if "keep_alive" in fields:
+            kwargs["keep_alive"] = conf.get("keep_alive", -1)
+        if "reasoning" in fields:
+            kwargs["reasoning"] = think
+        elif "think" in fields:
+            kwargs["think"] = think
+        if conf.get("temperature"):
+            kwargs["temperature"] = float(conf["temperature"])
+        num_ctx = int(cfg.num("OLLAMA_NUM_CTX", 0))
+        if num_ctx > 0 and "num_ctx" in fields:
+            kwargs["num_ctx"] = num_ctx
+        cls = ChatOllama if bypass_pii else redacting(ChatOllama)
+        return cls(**kwargs)
+    from langchain_openai import ChatOpenAI
+
+    kwargs = {}
+    if think is False:
+        kwargs["reasoning_effort"] = "none"
+    elif isinstance(think, str) and think:
+        kwargs["reasoning_effort"] = think
+    if conf.get("temperature"):
+        kwargs["temperature"] = float(conf["temperature"])
+    cls = ChatOpenAI if bypass_pii else redacting(ChatOpenAI)
+    return cls(base_url=conf["base_url"], api_key=conf["api_key"], model=model, timeout=30, max_retries=0, **kwargs)
+
+
+def embeddings_model(cfg: Settings):
+    """Local ``OllamaEmbeddings`` for ``embeddinggemma-2:latest`` when Ollama or ``OLLAMA_EMBED_MODEL`` is set."""
+    conf = cfg.llm()
+    embed_model = cfg.get("OLLAMA_EMBED_MODEL").strip()
+    if not embed_model and (conf is None or conf.get("provider") != "ollama"):
+        return None
+    from langchain_ollama import OllamaEmbeddings
+
+    fields = getattr(OllamaEmbeddings, "model_fields", {})
+    kwargs: dict = {
+        "model": embed_model or _OLLAMA_EMBED_MODEL,
+        "base_url": cfg.ollama_base_url(),
+    }
+    if "keep_alive" in fields:
+        kwargs["keep_alive"] = cfg.ollama_keep_alive()
+    return OllamaEmbeddings(**kwargs)
 
 
 def chat_model(cfg: Settings, role: Role):
@@ -112,6 +174,8 @@ def chat_model(cfg: Settings, role: Role):
     pii_enabled(cfg)
     prefix = "DEEP" if role in _DEEP_ROLES else "RESEARCH"
     override = cfg.get(f"{prefix}_{role.upper()}_MODEL")
+    if not override and role == "vision":
+        override = cfg.get("OLLAMA_VLM_MODEL")
     if not override and role == "fallback":
         override = cfg.get("DEEP_FALLBACK_MODEL")
     if role == "fallback" and not override:
@@ -121,6 +185,8 @@ def chat_model(cfg: Settings, role: Role):
     if role in ("writer", "planner") and not override:
         override = cfg.get("DEEP_RESEARCH_MODEL")
     model = override or conf["model"]
+    if conf.get("provider") == "ollama":
+        return _ollama_chat_model(cfg, conf, role, model, override)
     if role in _DEEP_ROLES:
         effort = cfg.get("DEEP_REASONING_EFFORT", "")
         effort = "" if str(effort).strip().lower() in ("off", "") else effort

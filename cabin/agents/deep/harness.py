@@ -1,15 +1,20 @@
 """Self-hosted Deep Agents SDK harness wrapper for Nova."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import sqlite3
+import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from deepagents import create_deep_agent
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from ...guard.classes import Guard
@@ -87,6 +92,62 @@ def _extract_final_text(state_or_msgs: Any) -> str:
     return ""
 
 
+def default_checkpoint_path() -> Path:
+    """Return durable LangGraph SQLite checkpoint DB path under ``XDG_DATA_HOME/nova-cabin``."""
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "nova-cabin" / "checkpoints.db"
+
+
+class ThreadSafeSqliteSaver(SqliteSaver):
+    """``SqliteSaver`` with WAL mode and asyncio-safe ``a*`` checkpoint methods."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__(conn)
+        self._op_lock = threading.Lock()
+        with self._op_lock:
+            self.setup()
+
+    @classmethod
+    def open(cls, path: str | Path) -> ThreadSafeSqliteSaver:
+        db_path = Path(path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return cls(conn)
+
+    def _run_locked(self, fn, *args, **kwargs):
+        with self._op_lock:
+            return fn(*args, **kwargs)
+
+    async def aget_tuple(self, config):
+        return await asyncio.to_thread(self._run_locked, self.get_tuple, config)
+
+    async def alist(self, config, *, filter=None, before=None, limit=None) -> AsyncIterator[Any]:
+        items = await asyncio.to_thread(
+            self._run_locked,
+            lambda: list(self.list(config, filter=filter, before=before, limit=limit)),
+        )
+        for item in items:
+            yield item
+
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        return await asyncio.to_thread(self._run_locked, self.put, config, checkpoint, metadata, new_versions)
+
+    async def aput_writes(self, config, writes, task_id, task_path=""):
+        await asyncio.to_thread(self._run_locked, self.put_writes, config, writes, task_id, task_path)
+
+    async def adelete_thread(self, thread_id: str) -> None:
+        await asyncio.to_thread(self._run_locked, self.delete_thread, thread_id)
+
+    def close(self) -> None:
+        with self._op_lock:
+            try:
+                self.conn.close()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("checkpoint db close skipped: %s", exc)
+
+
 class NovaDeepHarness:
     """Assembles and executes Nova's Deep Agents coordinator + scoped subagents."""
 
@@ -99,6 +160,7 @@ class NovaDeepHarness:
         subagent_model=None,
         store=None,
         checkpointer=None,
+        checkpoint_path: Path | None = None,
         briefs_dir: Path | None = None,
         enable_todos: bool = True,
     ) -> None:
@@ -107,10 +169,26 @@ class NovaDeepHarness:
         self.model = model
         self.subagent_model = subagent_model
         self.store = store if store is not None else build_store()
-        self.checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+        self._owns_checkpointer = checkpointer is None
+        if checkpointer is not None:
+            self.checkpointer = checkpointer
+        else:
+            target = checkpoint_path or default_checkpoint_path()
+            try:
+                self.checkpointer = ThreadSafeSqliteSaver.open(target)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SqliteSaver unavailable at %s (%s); falling back to MemorySaver", target, exc)
+                self.checkpointer = MemorySaver()
+                self._owns_checkpointer = False
         self.briefs_dir = briefs_dir
         self.enable_todos = enable_todos
         self.active_pid = "driver"
+
+    def close(self) -> None:
+        """Close the owned SQLite checkpoint connection if open."""
+        if self._owns_checkpointer and hasattr(self.checkpointer, "close"):
+            self.checkpointer.close()
+            self._owns_checkpointer = False
 
     def _pid_getter(self) -> str:
         return self.active_pid

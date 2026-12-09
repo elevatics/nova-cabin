@@ -27,7 +27,12 @@ ENV_KEYS = ("AIC_SDK_LICENSE", "AIC_MODEL_DIR", "AIC_VAD_MODEL", "AIC_ENHANCE_MO
             "AGENT_JOB_ANNOUNCE", "FLOWS_ENABLED", "STRIPE_SECRET_KEY", "TWILIO_ACCOUNT_SID",
             "TWILIO_VERIFY_SERVICE_SID", "TWILIO_API_KEY_SID", "TWILIO_API_KEY_SECRET", "DRIVER_PHONE",
             "OTEL_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_SERVICE_NAME", "MLFLOW_EXPERIMENT_ID",
-            "FINCHVOX_ENDPOINT", "FILLER_AFTER_MS", "BARGE_VERIFY_S", "LLM_FALLBACK_MODELS")
+            "FINCHVOX_ENDPOINT", "FILLER_AFTER_MS", "BARGE_VERIFY_S", "LLM_FALLBACK_MODELS",
+            "OLLAMA_KEEP_ALIVE", "OLLAMA_THINK", "OLLAMA_NUM_CTX", "DEEP_THINK", "VLM_BACKEND",
+            "CUDA_COHERE_MODEL", "CUDA_NEMOTRON_MODEL", "CUDA_STT_URL", "AIC_SHORT_NOISE_GUARD_S",
+            "OLLAMA_ROUTER_MODEL", "OLLAMA_FIREWALL_MODEL", "DSPY_ROUTER_ENABLED", "DSPY_FIREWALL_ENABLED",
+            "PERIPHERAL_MODE", "PERIPHERAL_URL", "PERIPHERAL_AUDIO", "PERIPHERAL_HOST", "PERIPHERAL_PORT",
+            "PERIPHERAL_TLS_CERT", "PERIPHERAL_TLS_KEY", "PERIPHERAL_TLS_CA")
 
 PROVIDERS = {
     #            base_url                                                key env              model env
@@ -37,10 +42,12 @@ PROVIDERS = {
     "xai":        ("https://api.x.ai/v1",                               "XAI_API_KEY",        "XAI_MODEL"),
     "anthropic":  ("https://api.anthropic.com/v1",                      "ANTHROPIC_API_KEY",  "ANTHROPIC_MODEL"),
     "groq":       ("https://api.groq.com/openai/v1",                    "GROQ_API_KEY",       "GROQ_MODEL"),
+    "ollama":     ("http://127.0.0.1:11434/v1",                         "OLLAMA_API_KEY",     "OLLAMA_MODEL"),
 }
 DEFAULT_FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
+DEFAULT_OLLAMA_MODEL = "nemotron-3.5-lightning:latest"
 PROVIDER_LABEL = {"openrouter": "OpenRouter", "openai": "OpenAI", "gemini": "Gemini",
-                  "xai": "Grok", "anthropic": "Claude", "groq": "Groq"}
+                  "xai": "Grok", "anthropic": "Claude", "groq": "Groq", "ollama": "Ollama"}
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
@@ -53,8 +60,13 @@ def load_dotenv(path: Path) -> dict[str, str]:
             continue
         k, v = line.split("=", 1)
         v = v.strip()
-        if v[:1] in "\"'" and v[-1:] == v[:1] and len(v) >= 2:
-            v = v[1:-1]
+        if v and v[0] in "\"'":
+            q = v[0]
+            end = v.find(q, 1)
+            if end != -1 and (end == len(v) - 1 or v[end + 1 :].lstrip().startswith("#")):
+                v = v[1:end]
+            else:
+                v = v.split(" #", 1)[0].split("\t#", 1)[0].strip()
         elif v.startswith("#"):
             v = ""                                  # empty value followed by a comment
         else:
@@ -83,7 +95,7 @@ class Settings:
     raw: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, env_file: Path | None = None) -> "Settings":
+    def load(cls, env_file: Path | None = None) -> Settings:
         env = env_file or ROOT / ".env"
         data = load_dotenv(env)
         data.update(_vault_secrets(env.parent))  # secrets decrypted into memory only
@@ -113,6 +125,31 @@ class Settings:
     def flag(self, key: str, default: bool = False) -> bool:
         return self.get(key, "true" if default else "false").lower() in ("1", "true", "yes", "on")
 
+    # ── Ollama helpers ──
+    def ollama_base_url(self) -> str:
+        """Native Ollama host URL (without trailing ``/`` or ``/v1``)."""
+        raw = self.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        return raw or "http://127.0.0.1:11434"
+
+    def ollama_keep_alive(self) -> int | str:
+        raw = self.get("OLLAMA_KEEP_ALIVE", "-1").strip()
+        try:
+            return int(raw)
+        except ValueError:
+            return raw or -1
+
+    def ollama_think(self, key: str = "OLLAMA_THINK", default: bool = False) -> bool | str:
+        raw = self.get(key).strip().lower()
+        if not raw:
+            return default
+        if raw in ("off", "false", "0", "no", "none"):
+            return False
+        if raw in ("on", "true", "1", "yes"):
+            return True
+        return raw
+
     # ── LLM ──
     def llm(self) -> dict | None:
         pref = self.get("LLM_PROVIDER", "openrouter").lower()
@@ -121,6 +158,23 @@ class Settings:
             if p not in PROVIDERS:
                 continue
             base, key_env, model_env = PROVIDERS[p]
+            if p == "ollama":
+                explicit = (pref == "ollama" or self.get("OLLAMA_MODEL")
+                            or self.get("OLLAMA_BASE_URL") or self.get("OLLAMA_API_KEY"))
+                if not explicit:
+                    continue
+                native_base = self.ollama_base_url()
+                base = f"{native_base}/v1"
+                key = self.get(key_env) or "ollama"
+                model = (self.get("LLM_MODEL") if p == pref and self.get("LLM_MODEL")
+                         else self.get(model_env)) or DEFAULT_OLLAMA_MODEL
+                return {"provider": p, "label": PROVIDER_LABEL[p], "base_url": base.rstrip("/"),
+                        "ollama_base_url": native_base, "api_key": key, "model": model,
+                        "temperature": self.get("LLM_TEMPERATURE"),
+                        "reasoning_effort": self.get("LLM_REASONING_EFFORT"),
+                        "keep_alive": self.ollama_keep_alive(),
+                        "think": self.ollama_think(),
+                        "fallbacks": []}
             key = self.get(key_env)
             if not key:
                 continue
@@ -160,6 +214,14 @@ class Settings:
                 "thermal_level": int(self.num("STT_FALLBACK_THERMAL_LEVEL", 3)),
                 "watchdog_s": self.num("LISTENER_WATCHDOG_S", 5),
                 "parakeet_partials": self.get("PARAKEET_PARTIALS", "off").lower()}
+
+    def stt_cuda(self) -> dict[str, str]:
+        """CUDA STT model identifiers and short-noise threshold for Jetson Thor."""
+        return {
+            "provider": self.get("STT_PROVIDER", "auto").strip().lower(),
+            "cohere_model": self.get("CUDA_COHERE_MODEL", "CohereLabs/cohere-transcribe-2.0-nano"),
+            "nemotron_model": self.get("CUDA_NEMOTRON_MODEL", "nvidia/nemotron-speech-streaming-en-0.6b"),
+        }
 
     @property
     def metric(self) -> bool:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 
+from .egress import bypass_pii_for_endpoint, is_local_url, is_loopback_host
 from .pii import Redactor, coarse_coords
 from .policy import (
     UNKNOWN_SENTINEL,
@@ -32,9 +33,12 @@ __all__ = [
     "Redactor",
     "ResponseObligations",
     "TurnOutcomes",
+    "bypass_pii_for_endpoint",
     "coarse_coords",
     "contains_unknown",
     "get_redactor",
+    "is_local_url",
+    "is_loopback_host",
     "normalize_unknowns",
     "pii_enabled",
 ]

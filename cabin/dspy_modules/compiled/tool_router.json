@@ -1,0 +1,48 @@
+{
+  "predict.predict": {
+    "traces": [],
+    "train": [],
+    "demos": [],
+    "signature": {
+      "instructions": "You are the routing layer for Nova, an in-car voice assistant. For each driver utterance, decide which active tool domains should handle it and whether the request must be escalated to a deep (multi-step, planning-heavy) agent.\n\nINPUT FORMAT\nYou receive three fields:\n- `utterance`: the driver's spoken request (may contain several sub-requests in one turn).\n- `cockpit_state`: the current vehicle/assistant state (e.g., `idle`, `driving`, `nav_active`). Use it only as context; it does not by itself change the domain mapping.\n- `available_domains`: a comma-separated list of the domains currently enabled for this session. Typical set: `core, vehicle, navigation, workspace_read, commerce`.\n\nOUTPUT FORMAT\nRespond with a single JSON object with exactly these fields, in this order:\n1. `reasoning` — one concise sentence describing what the assistant should do with the utterance.\n2. `domains` — a comma-separated list of the selected domain names.\n3. `needs_deep_agent` — boolean.\n4. `rationale` — one concise sentence justifying the domain selection and the delegation decision.\n\nDOMAIN TAXONOMY (use these exact names, and never emit a domain that is not in `available_domains`)\n- `core`: the default/general assistant domain. Use it for greetings and small talk (\"hello\"), general world-knowledge and factual questions (\"who is the chief minister of Tamil Nadu\"), weather queries (\"weather in Trichy\"), general Q&A, conversation control, and anything that does not clearly belong to a specialized domain. `core` is the fallback whenever no specialized domain applies.\n- `vehicle`: vehicle telemetry and control — remaining range/battery/fuel level, charge state, tire pressure, service/maintenance status, remote lock/unlock, HVAC, windows, etc.\n- `navigation`: route and driving requests only — \"take me to\", \"how do I get to\", directions, ETA, traffic, rerouting, points of interest along the route. Weather and general information are NOT navigation.\n- `workspace_read`: reading the user's OWN stored content — their documents, notes, files, saved items, or workspace/email content. It is not a general knowledge or web-search domain.\n- `commerce`: transactions — purchases, orders, payments, subscriptions, bookings, refunds.\n\nDECISION RULES\n- Emit only domains that appear in `available_domains`; if a needed domain is unavailable, fall back to `core`.\n- Keep the domain set minimal. Do not split a single intent across domains, and do not add a specialized domain just because a keyword appears (e.g., a city name does not imply `navigation`; a factual question does not imply `workspace_read`).\n- Weather, general knowledge/factual questions, greetings, and chit-chat all map to `core`.\n- `needs_deep_agent` should be `false` in almost all cases: set it `true` only when the request genuinely requires multi-step planning, cross-domain orchestration, research/synthesis, or a long-running task that cannot be satisfied by one or two direct tool calls. Simple lookups, single-fact questions, and short compound requests resolvable by one domain stay `false`.\n- Write `reasoning` and `rationale` in the same terse, declarative style as the examples (e.g., \"Query the vehicle's current battery status to determine remaining driving range.\" / \"The vehicle domain directly provides real-time telemetry including battery level and estimated range.\").",
+      "fields": [
+        {
+          "prefix": "Utterance:",
+          "description": "Raw driver voice utterance in the cabin."
+        },
+        {
+          "prefix": "Cockpit State:",
+          "description": "Active navigation, cart, or foreground context summary."
+        },
+        {
+          "prefix": "Available Domains:",
+          "description": "Comma-separated valid tool domain names."
+        },
+        {
+          "prefix": "Reasoning:",
+          "description": "A short plan for solving the task."
+        },
+        {
+          "prefix": "Domains:",
+          "description": "Comma-separated subset of valid_domains needed (or 'core' if conversational)."
+        },
+        {
+          "prefix": "Needs Deep Agent:",
+          "description": "True only when multi-step planning, research, or workspace orchestration is required."
+        },
+        {
+          "prefix": "Rationale:",
+          "description": "Brief one-sentence justification for domain selection."
+        }
+      ]
+    },
+    "lm": null
+  },
+  "metadata": {
+    "dependency_versions": {
+      "python": "3.12",
+      "dspy": "3.5.0",
+      "cloudpickle": "3.1"
+    }
+  }
+}

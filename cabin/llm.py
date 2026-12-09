@@ -15,7 +15,8 @@ from collections.abc import AsyncIterator
 
 import httpx
 
-from .guard import get_redactor
+from .guard import bypass_pii_for_endpoint, get_redactor
+from .think_filter import ThinkStripper
 
 log = logging.getLogger("llm")
 
@@ -35,6 +36,9 @@ class ChatClient:
         self._model = conf["model"]
         self.temperature = conf.get("temperature") or ""
         self.reasoning = conf.get("reasoning_effort") or ""
+        self.keep_alive = conf.get("keep_alive")
+        self.think = conf.get("think")
+        self._bypass_pii = bypass_pii_for_endpoint(self.provider, self.base)
         self.usage_ok = self.provider != "anthropic"
 
     @property
@@ -51,7 +55,9 @@ class ChatClient:
         self._model = value
 
     def _headers(self) -> dict:
-        h = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
+        h = {"Content-Type": "application/json"}
+        if self.key:
+            h["Authorization"] = f"Bearer {self.key}"
         if self.provider == "openrouter":
             h["HTTP-Referer"] = "https://elevatics.ai/cabin-assistant"
             h["X-Title"] = "Cabin Assistant"
@@ -59,8 +65,12 @@ class ChatClient:
 
     async def stream(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncIterator[tuple]:
         red = get_redactor()
-        restore_text = red.stream_restorer()
-        body: dict = {"model": self.model, "messages": red.redact_messages(messages), "stream": True}
+        bypass_pii = self._bypass_pii
+        restore_text = None if bypass_pii else red.stream_restorer()
+        strip_think = self.provider == "ollama" and self.think is not True
+        think_stripper = ThinkStripper() if strip_think else None
+        out_messages = messages if bypass_pii else red.redact_messages(messages)
+        body: dict = {"model": self.model, "messages": out_messages, "stream": True}
         if self.usage_ok:
             body["stream_options"] = {"include_usage": True}
         if tools:
@@ -70,6 +80,14 @@ class ChatClient:
             body["temperature"] = float(self.temperature)
         if self.reasoning:
             body["reasoning_effort"] = self.reasoning
+        if self.provider == "ollama":
+            if self.keep_alive is not None:
+                body["keep_alive"] = self.keep_alive
+            if not self.reasoning:
+                if self.think is False:
+                    body["reasoning_effort"] = "none"
+                elif isinstance(self.think, str) and self.think:
+                    body["reasoning_effort"] = self.think
 
         calls: dict[int, dict] = {}
         finish = None
@@ -102,7 +120,11 @@ class ChatClient:
                     for ch in chunk.get("choices", []):
                         delta = ch.get("delta") or {}
                         if delta.get("content"):
-                            text = restore_text(delta["content"])
+                            text = delta["content"]
+                            if think_stripper is not None:
+                                text = think_stripper(text)
+                            if text and restore_text is not None:
+                                text = restore_text(text)
                             if text:
                                 yield ("text", text)
                         for tc in delta.get("tool_calls") or []:
@@ -121,7 +143,9 @@ class ChatClient:
                         if ch.get("finish_reason"):
                             finish = ch["finish_reason"]
             break
-        tail = restore_text.flush()
+        tail = think_stripper.flush() if think_stripper is not None else ""
+        if restore_text is not None:
+            tail = (restore_text(tail) if tail else "") + restore_text.flush()
         if tail:
             yield ("text", tail)
         if calls:
@@ -130,7 +154,8 @@ class ChatClient:
                 c = calls[i]
                 if not c["id"]:
                     c["id"] = f"call_{i}"
-                c["arguments"] = red.restore_arguments(c["arguments"])
+                if not bypass_pii:
+                    c["arguments"] = red.restore_arguments(c["arguments"])
                 out.append(c)
             yield ("tool_calls", out)
         if usage:

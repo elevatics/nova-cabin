@@ -2,9 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from ..dspy_modules import load_compiled_instructions
+
+log = logging.getLogger("orchestration.router")
 
 _ROUTING_PATH = Path(__file__).with_name("surface_routing.json")
 
@@ -36,6 +43,57 @@ def load_surface_routing(path: Path | None = None) -> dict[str, Any]:
         return {"version": 1, "domains": {}, "a2a_backends": {}}
 
 
+def _ollama_route_domains(
+    instructions: str,
+    utterance: str,
+    cockpit_state: str,
+    cfg: Any,
+    valid_domains: set[str],
+) -> set[str] | None:
+    """Invoke local Ollama ``bonsai-2`` with compiled ``tool_router.json`` prompt; None on failure."""
+    model = str(cfg.get("OLLAMA_ROUTER_MODEL", "bonsai-2:latest") or "bonsai-2:latest").strip()
+    base = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else "http://127.0.0.1:11434"
+    avail = ", ".join(sorted(valid_domains))
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {
+                "role": "user",
+                "content": (
+                    f"utterance: {utterance}\n"
+                    f"cockpit_state: {cockpit_state}\n"
+                    f"available_domains: {avail}\n"
+                    'Reply as JSON with a "domains" string or list.'
+                ),
+            },
+        ],
+        "stream": False,
+        "temperature": 0.0,
+        "max_tokens": 160,
+        "reasoning_effort": "none",
+    }
+    req = urllib.request.Request(
+        f"{base.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if not content:
+            return None
+        m = re.search(r"\{[\s\S]*\}", content)
+        raw_domains: Any = json.loads(m.group(0)).get("domains") if m else content
+        items = raw_domains if isinstance(raw_domains, list) else str(raw_domains or "").replace("|", ",").split(",")
+        parsed = {str(x).strip().lower() for x in items if str(x).strip().lower() in valid_domains}
+        return parsed or None
+    except Exception as exc:  # noqa: BLE001
+        log.debug("DSPy Ollama tool router skipped: %s", exc)
+        return None
+
+
 class AutoToolsetCoordinator:
     """Selects active foreground tool schemas dynamically from utterance + live cockpit state.
 
@@ -44,12 +102,18 @@ class AutoToolsetCoordinator:
       ``agent_task_*``, ``respond_permission``, etc.) are always available.
     - When the utterance or live cockpit state (active navigation, open cart, running jobs)
       indicates specific domains, matching toolsets are attached cleanly without bloating prompts.
-    - When intent is open/ambiguous (no strong domain signal), all schemas remain available
-      so tool recall is never hurt.
+    - When intent is open/ambiguous (no strong domain signal), uses optional compiled DSPy router
+      (when Ollama is active) or exposes all schemas so tool recall is never hurt.
     """
 
-    def __init__(self, routing: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        routing: dict[str, Any] | None = None,
+        *,
+        llm_router_fn: Callable[[str, str, str], set[str] | None] | None = None,
+    ) -> None:
         self.routing = routing or load_surface_routing()
+        self._llm_router_fn = llm_router_fn
         domains = self.routing.get("domains") or {}
         self._by_domain: dict[str, set[str]] = {
             name: set(cfg.get("tools") or [])
@@ -71,15 +135,38 @@ class AutoToolsetCoordinator:
                 hits += 1
 
         # Include live state-active domains regardless of exact wording (follow-up turns).
+        state_flags: list[str] = []
         if engine is not None:
             if getattr(engine, "nav_open", False) or getattr(getattr(getattr(engine, "nav", None), "agent", None), "active", False):
                 matched.add("navigation")
+                state_flags.append("nav_active")
             shop = getattr(engine, "shop", None)
             if shop is not None and (getattr(shop, "co", None) is not None or getattr(shop, "place", None) is not None):
                 matched.add("commerce")
+                state_flags.append("cart_active")
             pay = getattr(engine, "payment", None)
             if pay is not None and getattr(pay, "co", None) is not None:
                 matched.add("commerce")
+                state_flags.append("payment_active")
+
+        if hits == 0 and text:
+            cfg = getattr(engine, "cfg", None) if engine is not None else None
+            cockpit_state = ", ".join(state_flags) if state_flags else "idle"
+            instructions = load_compiled_instructions("tool_router")
+            if instructions:
+                if self._llm_router_fn is not None:
+                    routed = self._llm_router_fn(instructions, text, cockpit_state)
+                    valid_routed = {d for d in (routed or set()) if d in self._by_domain}
+                    if valid_routed:
+                        matched.update(valid_routed)
+                        return matched
+                elif cfg is not None and (
+                    str(cfg.get("LLM_PROVIDER", "")).lower() == "ollama" or str(cfg.get("OLLAMA_ROUTER_MODEL", ""))
+                ) and (not hasattr(cfg, "flag") or cfg.flag("DSPY_ROUTER_ENABLED", True)):
+                    routed = _ollama_route_domains(instructions, text, cockpit_state, cfg, set(self._by_domain.keys()))
+                    if routed:
+                        matched.update(routed)
+                        return matched
 
         # Ambiguous conversational turn -> keep all foreground tools available for 100% recall.
         if hits == 0:

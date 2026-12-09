@@ -34,6 +34,12 @@ _DURATION_MULT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 _NON_SECRET_TOGGLES = (
     "LLM_PROVIDER",
+    "OLLAMA_MODEL",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_VLM_MODEL",
+    "OLLAMA_DECISION_MODEL",
+    "OLLAMA_EMBED_MODEL",
+    "VLM_BACKEND",
     "OPENROUTER_MODEL",
     "DEEP_COORDINATOR_MODEL",
     "DEEP_RESEARCH_MODEL",
@@ -53,6 +59,10 @@ _NON_SECRET_TOGGLES = (
     "MAPBOX_STYLE",
     "AGENT_HARNESS",
     "AUTO_TOOLSET_ROUTING",
+    "DSPY_ROUTER_ENABLED",
+    "DSPY_FIREWALL_ENABLED",
+    "PERIPHERAL_MODE",
+    "PERIPHERAL_AUDIO",
     "FLOWS_ENABLED",
     "MEMORY",
     "TELEMETRY",
@@ -461,6 +471,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="export redacted logs + diagnostics into a zip bundle")
     lp.add_argument("--no-doctor", action="store_true", help="skip live doctor probes during --export")
 
+    pp = sub.add_parser("peripheral-daemon", help="run secured peripheral bridge (GPS, F455 FaceID RPC, cam, audio)")
+    pp.add_argument("--host", default=None, help="bind host (default: PERIPHERAL_HOST or 127.0.0.1)")
+    pp.add_argument("--port", type=int, default=None, help="bind port (default: PERIPHERAL_PORT or 8770)")
+    pp.add_argument("--tls-cert", default=None, help="TLS certificate file path")
+    pp.add_argument("--tls-key", default=None, help="TLS private key file path")
+    pp.add_argument("--no-audio", action="store_true", help="disable /ws/audio duplex PCM streaming")
+    pp.add_argument("--check", action="store_true", help="validate TLS/secret config and exit without starting")
+
     args, rest = ap.parse_known_args(argv)
 
     if args.cmd == "run":
@@ -481,6 +499,18 @@ def main(argv: list[str] | None = None) -> int:
         return vault.main(v_argv)
     if args.cmd == "logs":
         return _cmd_logs(args)
+    if args.cmd == "peripheral-daemon":
+        from .peripherals.daemon import run_daemon
+        cfg = config.Settings.load(args.env if args.env.is_file() else None)
+        return run_daemon(
+            cfg,
+            host=args.host,
+            port=args.port,
+            cert=args.tls_cert,
+            key=args.tls_key,
+            audio_enabled=not args.no_audio,
+            check_only=args.check,
+        )
     return 1
 
 

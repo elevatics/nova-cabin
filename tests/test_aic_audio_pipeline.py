@@ -163,3 +163,58 @@ def test_speaker_gate_drops_passenger_handsfree_and_keeps_driver_or_tap(tmp_path
         assert ("toast", "No LLM configured — add a key to .env") in emitted
 
     asyncio.run(_run())
+
+
+def test_aic_env_toggles_and_summary(monkeypatch):
+    from cabin.config import Settings
+    from cabin.pipeline import frontend as fe
+
+    monkeypatch.setattr(fe, "QuailEnhancer", lambda *a, **k: object())
+    monkeypatch.setattr(fe, "SileroOnnxVADAnalyzer", lambda **kw: SimpleNamespace(kind="silero", params=kw.get("params")))
+    monkeypatch.setattr(fe, "_build_aic_vad", lambda *a, **k: SimpleNamespace(kind="aic"))
+
+    # VAD_ENHANCE=on|true|1|quail-vf-s enables EnhancedVADAnalyzer; off disables it
+    for val in ("on", "true", "1", "quail-vf-s"):
+        vad = fe.build_vad_analyzer(Settings({"VAD_ENGINE": "silero", "VAD_ENHANCE": val, "AIC_SDK_LICENSE": "lic"}))
+        assert isinstance(vad, fe.EnhancedVADAnalyzer)
+    vad_off = fe.build_vad_analyzer(Settings({"VAD_ENGINE": "silero", "VAD_ENHANCE": "off", "AIC_SDK_LICENSE": "lic"}))
+    assert getattr(vad_off, "kind", None) == "silero"
+
+    # AIC_ENHANCE_MODEL=off disables pre-STT AICEnhanceProcessor; default/model enables it
+    front_on = fe.build_frontend(Settings({
+        "VAD_ENGINE": "aic",
+        "AIC_SDK_LICENSE": "lic",
+        "AIC_ENHANCE_MODEL": "quail-vf-2.3-s-16khz",
+        "AIC_TYTO_ENABLED": "false",
+    }))
+    assert len(front_on.pre_stt_enhance) == 1
+    assert getattr(front_on.pre_stt_enhance[0], "_model_id", None) == "quail-vf-2.3-s-16khz"
+
+    front_off = fe.build_frontend(Settings({
+        "VAD_ENGINE": "silero",
+        "VAD_ENHANCE": "off",
+        "AIC_SDK_LICENSE": "lic",
+        "AIC_ENHANCE_MODEL": "off",
+        "AIC_TYTO_ENABLED": "false",
+    }))
+    assert front_off.pre_stt_enhance == []
+
+    summary_on = fe.aic_config_summary(Settings({
+        "VAD_ENGINE": "aic",
+        "VAD_ENHANCE": "on",
+        "AIC_ENHANCE_MODEL": "quail-vf-2.3-s-16khz",
+        "AIC_SDK_LICENSE": "lic",
+    }))
+    assert summary_on["aic_enabled"] is True
+    assert summary_on["aic_vad_active"] is True
+    assert summary_on["aic_enhance_active"] is True
+
+    summary_off = fe.aic_config_summary(Settings({
+        "VAD_ENGINE": "silero",
+        "VAD_ENHANCE": "off",
+        "AIC_ENHANCE_MODEL": "off",
+        "AIC_SDK_LICENSE": "lic",
+    }))
+    assert summary_off["aic_enabled"] is False
+    assert summary_off["aic_vad_active"] is False
+    assert summary_off["aic_enhance_active"] is False

@@ -62,6 +62,7 @@ class Memory:
         self.store: SessionStore | None = None
         self.profile: ProfileStore | None = None
         self.session: Session | None = None
+        self._embedder = None
         self._turns_since_mine = 0
         self._mined_id = 0
         self._mining: asyncio.Task | None = None
@@ -90,8 +91,89 @@ class Memory:
         else:
             session = store.open_session(self.driver_id)
         self.store, self.profile, self.session = store, profile, session
+        self._embedder = self._init_embedder()
         self._set_summary_slot(store.summary(session.id))
         self._refresh_profile_line()
+
+    def _init_embedder(self):
+        cfg = getattr(self.engine, "cfg", None)
+        if cfg is None or not hasattr(cfg, "llm"):
+            return None
+        try:
+            from ..agents.lc.models import embeddings_model
+
+            return embeddings_model(cfg)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("embeddings_model unavailable; hybrid recall uses lexical only: %s", exc)
+            return None
+
+    async def remember_fact(
+        self,
+        content: str,
+        *,
+        kind: str = "fact",
+        subject: str = "",
+        valid_until: float | None = None,
+        supersede_subject: bool = True,
+    ) -> int:
+        if self.store is None:
+            raise RuntimeError("Memory store is not loaded")
+        return await asyncio.to_thread(
+            self.store.add_cell,
+            self.driver_id,
+            content,
+            kind=kind,
+            subject=subject,
+            valid_until=valid_until,
+            supersede_subject=supersede_subject,
+            embedder=self._embedder,
+        )
+
+    async def consolidate_scene(self, theme: str, summary: str, *, cell_ids: list[int] | None = None) -> int:
+        if self.store is None:
+            raise RuntimeError("Memory store is not loaded")
+        return await asyncio.to_thread(
+            self.store.consolidate_scene,
+            self.driver_id,
+            theme,
+            summary,
+            cell_ids=cell_ids,
+            embedder=self._embedder,
+        )
+
+    async def add_relation(
+        self,
+        src: str,
+        rel: str,
+        dst: str,
+        *,
+        weight: float = 1.0,
+        cell_id: int | None = None,
+        valid_until: float | None = None,
+    ) -> int:
+        if self.store is None:
+            raise RuntimeError("Memory store is not loaded")
+        return await asyncio.to_thread(
+            self.store.add_edge,
+            self.driver_id,
+            src,
+            rel,
+            dst,
+            weight=weight,
+            cell_id=cell_id,
+            valid_until=valid_until,
+        )
+
+    async def recall(self, query: str, *, limit: int = 5) -> dict:
+        if self.store is None:
+            return {"cells": [], "scenes": [], "edges": []}
+        return await asyncio.to_thread(
+            self.store.recall,
+            self.driver_id,
+            query,
+            limit=limit,
+            embedder=self._embedder,
+        )
 
     async def load(self) -> None:
         await asyncio.to_thread(self._load_sync)

@@ -7,8 +7,10 @@ httpx clients created before ``install_egress`` ran (other than one passed to it
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import threading
+from urllib.parse import urlparse
 
 import httpx
 
@@ -43,11 +45,37 @@ def mode() -> str:
     return _state["mode"]
 
 
-def host_allowed(host: str) -> bool:
-    host = (host or "").lower().strip(".")
-    if host in _LOOPBACK:
+def is_loopback_host(host: str | None) -> bool:
+    """True when ``host`` is a loopback hostname or IP address (e.g. localhost, 127.0.0.1, ::1)."""
+    clean = (host or "").strip().lower().strip(".").strip("[]")
+    if not clean:
+        return False
+    if clean in _LOOPBACK:
         return True
-    return any(host == s or host.endswith("." + s) for s in (*EGRESS_ALLOW, *_state["extra"]))
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_url(url: str | None) -> bool:
+    """True when ``url`` targets a loopback host."""
+    if not url:
+        return False
+    parsed = urlparse(url if "://" in url else f"http://{url}")
+    return is_loopback_host(parsed.hostname)
+
+
+def bypass_pii_for_endpoint(provider: str | None, base_url: str | None) -> bool:
+    """Bypass cloud PII redaction only for local loopback Ollama endpoints."""
+    return (provider or "").strip().lower() == "ollama" and is_local_url(base_url)
+
+
+def host_allowed(host: str) -> bool:
+    clean = (host or "").lower().strip(".")
+    if is_loopback_host(clean):
+        return True
+    return any(clean == s or clean.endswith("." + s) for s in (*EGRESS_ALLOW, *_state["extra"]))
 
 
 def _check(request: httpx.Request) -> None:

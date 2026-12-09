@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import logging
 import multiprocessing as mp
 import os
@@ -10,9 +12,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx
 import numpy as np
+from PIL import Image
 
+from ..guard import is_local_url
 from ..guard.pii import Redactor
+from ..think_filter import strip_think_tags
 from . import hailo_models
 
 log = logging.getLogger("vision.vlm")
@@ -80,14 +86,27 @@ def resolve_prompt(question_id: str, *, free_text: str | None = None,
     raise ValueError(f"unknown scene question: {question_id!r}")
 
 
-def sanitize_answer(raw: str, redactor: Redactor | None = None) -> str:
-    """Strip special tokens, normalize whitespace, redact PII, and cap at ``MAX_ANSWER_CHARS``."""
-    text = (raw or "").replace("<|im_end|>", " ")
+def sanitize_answer(raw: str, redactor: Redactor | None = None, *, redact: bool = True) -> str:
+    """Strip think/special tokens, normalize whitespace, optionally redact PII, and cap at ``MAX_ANSWER_CHARS``."""
+    text = strip_think_tags((raw or "").replace("<|im_end|>", " "))
     text = " ".join(text.split())
-    clean = (redactor or Redactor()).redact(text)
+    clean = (redactor or Redactor()).redact(text) if redact else text
     if len(clean) > MAX_ANSWER_CHARS:
         clean = clean[:MAX_ANSWER_CHARS].rstrip()
     return clean
+
+
+def encode_frame_jpeg_b64(img: np.ndarray, max_dim: int = 768) -> str:
+    """Encode an HxWx3 RGB uint8 numpy frame as a base64 JPEG for Ollama vision."""
+    arr = np.asarray(img)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    pil = Image.fromarray(arr, mode="RGB")
+    if max(pil.size) > max_dim:
+        pil.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    pil.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 class _ProcessWorker:
@@ -266,3 +285,101 @@ class HailoVlm:
         if self._bus is not None:
             self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
         return clean
+
+
+class OllamaVlm:
+    """Local/LAN Ollama multimodal VLM (``gemma4:e4b``) for cabin scene questions."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "gemma4:e4b",
+        base_url: str = "http://127.0.0.1:11434",
+        bus=None,
+        speed_kmh: Callable[[], float] | None = None,
+        redactor: Redactor | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        gen_timeout_s: float = 30.0,
+        keep_alive: int | str = -1,
+        http: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._model = (model or "gemma4:e4b").strip()
+        self._base_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        self._bus = bus
+        self._speed_kmh = speed_kmh or (lambda: 0.0)
+        self._redactor = redactor or Redactor()
+        self._max_tokens = int(max_tokens)
+        self._gen_timeout_s = float(gen_timeout_s)
+        self._keep_alive = keep_alive
+        self._http = http
+        self._owns_http = http is None
+        self._closed = False
+        self._loaded = False
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self._gen_timeout_s)
+            self._owns_http = True
+        return self._http
+
+    async def unload(self) -> None:
+        self._loaded = False
+
+    async def close(self) -> None:
+        self._closed = True
+        self._loaded = False
+        if self._http is not None and self._owns_http:
+            await self._http.aclose()
+            self._http = None
+
+    async def ask(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> str:
+        """Answer a scene question for ``frame`` via ``/api/chat`` and publish ``vlm.answer``."""
+        qid, question = resolve_prompt(question_id, free_text=free_text, speed_kmh=float(self._speed_kmh()))
+        if self._closed:
+            raise RuntimeError("VLM is closed")
+        img_b64 = encode_frame_jpeg_b64(frame)
+        body = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question, "images": [img_b64]},
+            ],
+            "stream": False,
+            "think": False,
+            "keep_alive": self._keep_alive,
+            "options": {"num_predict": self._max_tokens},
+        }
+        r = await self._client().post(f"{self._base_url}/api/chat", json=body, timeout=self._gen_timeout_s)
+        r.raise_for_status()
+        data = r.json()
+        self._loaded = True
+        raw = ((data.get("message") or {}).get("content")) or ""
+        clean = sanitize_answer(raw, self._redactor, redact=not is_local_url(self._base_url))
+        if self._bus is not None:
+            self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
+        return clean
+
+
+def make_vlm(cfg, *, bus=None, speed_kmh: Callable[[], float] | None = None, idle_s: float = DEFAULT_IDLE_S):
+    """Select ``OllamaVlm`` when configured/on Thor, else ``HailoVlm``."""
+    backend = (os.environ.get("VLM_BACKEND") or cfg.get("VLM_BACKEND", "auto") or "auto").strip().lower()
+    ollama_vlm = (os.environ.get("OLLAMA_VLM_MODEL") or cfg.get("OLLAMA_VLM_MODEL", "")).strip()
+    provider = (os.environ.get("LLM_PROVIDER") or cfg.get("LLM_PROVIDER", "")).strip().lower()
+    if backend == "ollama" or (backend == "auto" and (ollama_vlm or provider == "ollama")):
+        base_url = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else (
+            os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
+        ).rstrip("/")
+        keep_alive = cfg.ollama_keep_alive() if hasattr(cfg, "ollama_keep_alive") else -1
+        return OllamaVlm(
+            model=ollama_vlm or "gemma4:e4b",
+            base_url=base_url,
+            bus=bus,
+            speed_kmh=speed_kmh,
+            keep_alive=keep_alive,
+        )
+    hailo_model = (os.environ.get("HAILO_VLM") or cfg.get("HAILO_VLM", "qwen3-vl") or "qwen3-vl").strip()
+    return HailoVlm(model=hailo_model, bus=bus, speed_kmh=speed_kmh, idle_s=idle_s)

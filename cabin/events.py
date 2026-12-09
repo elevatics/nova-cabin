@@ -89,6 +89,9 @@ def install(engine) -> None:
     cfg = engine.cfg
     timeout_s = cfg.num("TYPESAFE_TIMEOUT_S", 4.0)
     http = httpx.AsyncClient(timeout=timeout_s)
+    dec_model = (cfg.get("OLLAMA_DECISION_MODEL") or "").strip()
+    use_ollama = bool(dec_model) or cfg.get("LLM_PROVIDER", "").strip().lower() == "ollama"
+    ollama_base = cfg.ollama_base_url() if use_ollama and hasattr(cfg, "ollama_base_url") else None
     engine.typesafe = TypeSafe(
         http,
         cfg.get("TYPESAFE_API_KEY") or None,
@@ -96,6 +99,8 @@ def install(engine) -> None:
         timeout_s=timeout_s,
         openrouter_key=cfg.get("OPENROUTER_API_KEY") or None,
         fallback_model=(cfg.get("TYPESAFE_FALLBACK_MODEL") or "perplexity/pplx-decider-v1.3:free").strip(),
+        ollama_base_url=ollama_base,
+        ollama_model=(dec_model or "d3:4b") if use_ollama else None,
     )
     engine.locale = locale_for(cfg, getattr(engine, "vehicle", None))
     closers = getattr(engine, "closers", None)

@@ -199,7 +199,22 @@ def make_stt(cfg: Settings, http: httpx.AsyncClient):
     def parakeet():
         from .providers.stt_parakeet import load
         return load(cfg.get("PARAKEET_LIB"), cfg.get("PARAKEET_MODEL"), cfg.flag("STT_PARTIALS"), cfg.flag("ASR_GATE", True))
+
+    def cuda_cohere():
+        from .providers.stt_cuda import DEFAULT_COHERE_MODEL, load_cuda_stt
+        url = cfg.get("CUDA_STT_URL")
+        kw = {"base_url": url} if url else {}
+        return load_cuda_stt("cuda_cohere", cfg.get("CUDA_COHERE_MODEL") or DEFAULT_COHERE_MODEL, lang, **kw)
+
+    def cuda_nemotron():
+        from .providers.stt_cuda import DEFAULT_NEMOTRON_MODEL, load_cuda_stt
+        url = cfg.get("CUDA_STT_URL")
+        kw = {"base_url": url} if url else {}
+        return load_cuda_stt("cuda_nemotron", cfg.get("CUDA_NEMOTRON_MODEL") or DEFAULT_NEMOTRON_MODEL, lang, **kw)
+
     cands["parakeet"] = parakeet
+    cands["cuda_cohere"] = cuda_cohere
+    cands["cuda_nemotron"] = cuda_nemotron
     order = [pref] if pref in cands else []
     order += [k for k in ("parakeet", "deepgram", "openai", "groq") if k not in order]
     for k in order:

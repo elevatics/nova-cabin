@@ -35,7 +35,7 @@ from pipecat.workers.runner import WorkerRunner
 from ..config import Settings
 from ..telemetry import otel
 from .echo import EchoGate
-from .frontend import build_frontend
+from .frontend import aic_config_summary, build_frontend
 from .stt_parakeet_service import ParakeetCppSTTService
 from .stt_transcribe import TranscribeCppSTTService
 from .wake_gate import WakeDetectedFrame, WakeRejectedFrame
@@ -51,6 +51,39 @@ WATCHDOG_S = 5.0
 MIC_GAP_S = 1.0
 HEARTBEAT_PERIOD_S = 1.0
 HEARTBEAT_MONITOR_S = 5.0
+DEFAULT_SHORT_NOISE_GUARD_S = 0.85
+
+_SAFETY_CONTROL_VERBS = frozenset({"stop", "cancel", "abort", "mute", "pause", "resume"})
+_SHORT_NOISE_FILLERS = frozenset({
+    "oh", "uh", "um", "ah", "hm", "hmm", "mm", "mhm", "huh", "hey",
+    "ok", "okay", "yeah", "yep", "nah", "perfect", "good", "thanks", "hi",
+})
+
+
+def _estimate_syllables(word: str) -> int:
+    groups = re.findall(r"[aeiouy]+", word.lower())
+    return max(1 if word else 0, len(groups))
+
+
+def is_short_noise_turn(
+    text: str,
+    speech_s: float | None,
+    *,
+    active_confirmation: bool = False,
+    min_speech_s: float = DEFAULT_SHORT_NOISE_GUARD_S,
+) -> bool:
+    """Return True when a transcript looks like brief AICQuailVAD ambient noise rather than a command."""
+    if len(re.sub(r"[^\w]", "", text or "")) < 2:
+        return True
+    if active_confirmation or speech_s is None or speech_s >= min_speech_s:
+        return False
+    words = re.findall(r"[A-Za-z0-9']+", text.lower())
+    if len(words) != 1:
+        return False
+    word = words[0]
+    if word in _SAFETY_CONTROL_VERBS:
+        return False
+    return word in _SHORT_NOISE_FILLERS or _estimate_syllables(word) <= 1
 
 
 class ListenerEngine(Protocol):
@@ -124,10 +157,11 @@ class EngineBridge(FrameProcessor):
     """Last processor: turns speech and transcript frames into engine calls."""
 
     def __init__(self, engine: ListenerEngine, *, final_timeout_s: float = FINAL_TIMEOUT_S,
-                 clock=time.monotonic, **kwargs) -> None:
+                 short_noise_guard_s: float = 0.0, clock=time.monotonic, **kwargs) -> None:
         super().__init__(**kwargs)
         self._engine = engine
         self._final_timeout_s = final_timeout_s
+        self._short_noise_guard_s = max(0.0, float(short_noise_guard_s))
         self._clock = clock
         self._stopped_at: float | None = None
         self._speech_end_at: float | None = None
@@ -214,6 +248,25 @@ class EngineBridge(FrameProcessor):
         if len(re.sub(r"[^\w]", "", text)) < 2:
             self._engine.voice_dropped()
             used = False
+        elif self._short_noise_guard_s > 0:
+            orch = getattr(self._engine, "orchestrator", None)
+            broker = getattr(orch, "broker", None) if orch is not None else None
+            active_confirmation = bool(
+                getattr(self._engine, "awaiting_confirmation", False)
+                or getattr(self._engine, "wake_active", False)
+                or (broker is not None and getattr(broker, "pending", None))
+            )
+            if is_short_noise_turn(
+                text,
+                self._speech_s,
+                active_confirmation=active_confirmation,
+                min_speech_s=self._short_noise_guard_s,
+            ):
+                log.info("dropped short AIC noise turn (%s s): %r", round(self._speech_s or 0.0, 2), text)
+                self._engine.voice_dropped()
+                used = False
+            else:
+                used = self._engine.voice_respond(text) is not False
         else:
             used = self._engine.voice_respond(text) is not False
         log.info("listener final state=%s used=%s text_len=%d", state, used, len(text))
@@ -391,14 +444,14 @@ def build_listener(settings: Settings, engine: ListenerEngine, *,
             )
 
         if stt is None:
-            if pref == "parakeet" and fallback is not None:
+            if pref in ("parakeet", "cuda_cohere", "cuda_nemotron") and fallback is not None:
                 stt = _parakeet_primary()
             else:
                 stt = TranscribeCppSTTService.from_settings(settings, vocabulary=_vocabulary)
                 if stt is None and fallback is not None:
                     stt = _parakeet_primary()
         if stt is None:
-            log.error("VOICE_PIPELINE=pipecat needs NEMOTRON_MODEL or Parakeet; using the legacy listener")
+            log.error("VOICE_PIPELINE=pipecat needs NEMOTRON_MODEL, CUDA STT, or Parakeet; using the legacy listener")
             return None
         if on_turn_audio is not None and hasattr(stt, "_on_turn_audio"):
             stt._on_turn_audio = on_turn_audio
@@ -409,7 +462,10 @@ def build_listener(settings: Settings, engine: ListenerEngine, *,
             fe_kwargs["on_tyto_window"] = on_tyto_window
             fe_kwargs["thermal_flags"] = getattr(engine, "thermal_flags", None)
         front = build_frontend(settings, **fe_kwargs)
-        source, bridge = EngineAudioSource(), EngineBridge(engine, final_timeout_s=final_timeout_s)
+        aic = aic_config_summary(settings)
+        noise_guard_s = settings.num("AIC_SHORT_NOISE_GUARD_S", DEFAULT_SHORT_NOISE_GUARD_S) if aic["aic_enabled"] else 0.0
+        source, bridge = EngineAudioSource(), EngineBridge(engine, final_timeout_s=final_timeout_s,
+                                                           short_noise_guard_s=noise_guard_s)
         gate = EchoGate(accepting=getattr(engine, "accepting_turns", None),
                         sensitivity=settings.num("VAD_SENSITIVITY", 0.6))
         pipeline = Pipeline([source, *front.before_stt, gate, *front.pre_stt_enhance, stt, *front.after_stt, bridge])
