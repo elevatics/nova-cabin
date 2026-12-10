@@ -8,6 +8,7 @@ back through ``on_change``. The row is absent (``available`` false) when the eng
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable
 
@@ -45,6 +46,7 @@ class GoogleRow:
         self._busy: str = ""
         self._task: asyncio.Task | None = None
         self._errors: dict[str, str] = {}
+        self._challenges: dict[str, dict[str, str]] = {}
 
     @property
     def service(self):
@@ -65,9 +67,12 @@ class GoogleRow:
                 services = _with_reconnect(report(pid))
             except ValueError:
                 services = {}
+        ch = self._challenges.get(pid) or {}
         return {"available": True, "connected": bool(st["connected"]),
                 "email": mask_email(str(st["email"] or "")),
-                "busy": self._busy == pid, "error": self._errors.get(pid, ""), "services": services}
+                "busy": self._busy == pid, "error": self._errors.get(pid, ""), "services": services,
+                "qr_url": str(ch.get("qr_url") or ""), "qr_image": str(ch.get("qr_image") or ""),
+                "app_label": str(ch.get("app_label") or "")}
 
     def handlers(self) -> dict:
         return {"driver_google_connect": self.connect, "driver_google_disconnect": self.disconnect,
@@ -83,17 +88,34 @@ class GoogleRow:
         if google is None or self._busy:
             return
         self._errors.pop(pid, None)
+        self._challenges.pop(pid, None)
         self._busy = pid
         self._task = asyncio.ensure_future(self._run_connect(google, pid, service))
         self._on_change()
 
     async def _run_connect(self, google, pid: str, service: str) -> None:
+        def on_challenge(ch: dict[str, str]) -> None:
+            self._challenges[pid] = {
+                "qr_url": str(ch.get("qr_url") or ""),
+                "qr_image": str(ch.get("qr_image") or ""),
+                "app_label": str(ch.get("app_label") or ""),
+            }
+            self._on_change()
+
+        kw: dict = {}
+        try:
+            sig = inspect.signature(google.connect)
+            if "on_auth_challenge" in sig.parameters:
+                kw["on_auth_challenge"] = on_challenge
+        except (TypeError, ValueError):
+            pass
+
         try:
             if service:
-                await google.connect(pid, service=service)
+                await google.connect(pid, service=service, **kw)
             else:
                 log.info("google connect for profile %s: identity only", pid)
-                await google.connect(pid)
+                await google.connect(pid, **kw)
         except asyncio.CancelledError:
             raise
         except GoogleError as e:
@@ -103,6 +125,7 @@ class GoogleRow:
             self._errors[pid] = FAILED
         finally:
             self._busy = ""
+            self._challenges.pop(pid, None)
             self._on_change()
 
     async def disable(self, payload: dict) -> None:
@@ -147,6 +170,7 @@ class GoogleRow:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._busy = ""
+        self._challenges.clear()
         self._on_change()
 
     async def disconnect(self, payload: dict) -> None:

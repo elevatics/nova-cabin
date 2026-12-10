@@ -226,6 +226,16 @@ GlassPanel {
                         var google = (person && person.google) || ({})
                         return google.services || ({})
                     }
+                    qrUrl: {
+                        var person = root.primaryPerson()
+                        var google = (person && person.google) || ({})
+                        return google.qr_url || ""
+                    }
+                    qrImage: {
+                        var person = root.primaryPerson()
+                        var google = (person && person.google) || ({})
+                        return google.qr_image || ""
+                    }
                 }
             }
         }

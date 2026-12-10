@@ -15,6 +15,8 @@ Item {
     property bool managing: false
     property string detail: ""
     property bool disconnecting: false
+    property string qrUrl: ""
+    property string qrImage: ""
     property var shown: []
     property var installed: []
 
@@ -279,17 +281,54 @@ Item {
                 objectName: "googleWait"
                 visible: root.busy
                 width: parent.width
-                text: "Waiting for Google…"
+                text: root.qrUrl !== "" ? "Scan with your phone to sign in to Google" : "Waiting for Google…"
                 textFormat: Text.PlainText
                 color: Theme.text
                 font.family: Theme.family
                 font.pixelSize: Theme.fsBody
             }
-            PillButton {
-                objectName: "googleWaitCancel"
+            Rectangle {
+                objectName: "googleQrCard"
+                visible: root.busy && root.qrImage !== ""
+                width: 228
+                height: 228
+                radius: 16
+                color: "#FFFFFF"
+                Image {
+                    objectName: "googleQrImage"
+                    anchors.centerIn: parent
+                    width: 204
+                    height: 204
+                    fillMode: Image.PreserveAspectFit
+                    smooth: false
+                    source: root.qrImage
+                }
+            }
+            Text {
+                objectName: "googleQrUrlText"
+                visible: root.busy && root.qrUrl !== ""
+                width: parent.width
+                wrapMode: Text.WrapAnywhere
+                text: root.qrUrl
+                textFormat: Text.PlainText
+                color: Theme.textDim
+                font.family: Theme.family
+                font.pixelSize: Theme.fsCaption
+            }
+            Row {
                 visible: root.busy
-                text: "Cancel"
-                onClicked: assistant.actionTriggered("driver_google_cancel", ({}))
+                spacing: 12
+                PillButton {
+                    objectName: "googleCopyUrl"
+                    visible: root.qrUrl !== ""
+                    text: "Copy URL"
+                    onClicked: assistant.copyText(root.qrUrl)
+                }
+                PillButton {
+                    objectName: "googleWaitCancel"
+                    text: "Cancel"
+                    onClicked: assistant.actionTriggered("driver_google_cancel", ({}))
+                }
             }
             Text {
                 objectName: "appsError"

@@ -24,13 +24,12 @@ import asyncio
 import inspect
 import logging
 import time
-import webbrowser
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import httpx
 
-from . import loopback, oauth
+from . import loopback, oauth, qr
 from .tokens import StoredAccount, TokenStore, TokenStoreError
 
 log = logging.getLogger("google")
@@ -46,16 +45,9 @@ class GoogleNotConnected(GoogleError):
     pass
 
 
-def default_open_url(url: str) -> bool:
-    """Open ``url`` with Qt's desktop services when a Qt application exists, else the ``webbrowser`` module."""
-    try:
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices, QGuiApplication
-        if QGuiApplication.instance() is not None:
-            return bool(QDesktopServices.openUrl(QUrl(url)))
-    except ImportError:
-        pass
-    return webbrowser.open(url)
+def default_open_url(url: str, browser: str = "") -> bool:
+    """Open ``url`` via ``OAUTH_BROWSER`` (or Qt/webbrowser default)."""
+    return oauth.open_oauth_browser(url, browser)
 
 
 Gate = Callable[[str, str], "bool | Awaitable[bool]"]
@@ -67,6 +59,7 @@ class GoogleAccount:
         self._cfg = cfg
         self._http = http
         self.store = store or TokenStore()
+        self._custom_open_url = open_url is not None
         self._open_url = open_url or default_open_url
         self._gate = gate
         self._access: dict[tuple[str, str], tuple[str, float]] = {}
@@ -89,6 +82,14 @@ class GoogleAccount:
     @property
     def allowed_hd(self) -> str:
         return self._cfg.get("GOOGLE_ALLOWED_HD", "").strip().lower()
+
+    @property
+    def relay_url(self) -> str:
+        return (self._cfg.get("GOOGLE_OAUTH_RELAY_URL") or self._cfg.get("GOOGLE_RELAY_URL") or "").strip().rstrip("/")
+
+    @property
+    def oauth_browser(self) -> str:
+        return self._cfg.get("OAUTH_BROWSER", "").strip()
 
     def _client(self) -> tuple[str, str]:
         cid, secret = self._cfg.get("GOOGLE_OAUTH_CLIENT_ID"), self._cfg.get("GOOGLE_OAUTH_CLIENT_SECRET")
@@ -168,11 +169,18 @@ class GoogleAccount:
         info = self.services(pid).get(svc)
         return bool(info and info["granted"] and info["enabled"])
 
-    async def connect(self, pid: str, via: str = "screen", service: str | None = None) -> dict:
-        if via == "phone":
-            raise NotImplementedError("Connecting with a phone is not available yet")
-        if via != "screen":
-            raise ValueError("via must be 'screen'")
+    async def connect(
+        self,
+        pid: str,
+        via: str = "screen",
+        service: str | None = None,
+        *,
+        on_auth_challenge: Callable[[dict[str, str]], object] | None = None,
+    ) -> dict:
+        if via not in ("screen", "phone"):
+            raise ValueError("via must be 'screen' or 'phone'")
+        if via == "phone" and not self.relay_url:
+            raise NotImplementedError("Connecting with a phone requires GOOGLE_OAUTH_RELAY_URL")
         if service == "":
             service = None
         self.store.path(pid)                                   # validates the id
@@ -187,9 +195,130 @@ class GoogleAccount:
             raise GoogleError("Google sign-in is already in progress.")
         self._connecting.add(pid)
         try:
+            if self.relay_url:
+                return await self._connect_relay(
+                    pid,
+                    client_id,
+                    client_secret,
+                    service,
+                    scopes,
+                    on_auth_challenge=on_auth_challenge,
+                )
             return await self._connect_screen(pid, client_id, client_secret, service, scopes)
         finally:
             self._connecting.discard(pid)
+
+    def _open_auth_browser(self, url: str) -> None:
+        if self._custom_open_url:
+            self._open_url(url)
+        else:
+            oauth.open_oauth_browser(url, self.oauth_browser)
+
+    async def _finish_code_exchange(
+        self,
+        pid: str,
+        client_id: str,
+        client_secret: str,
+        service: str | None,
+        scopes: tuple[str, ...],
+        code: str,
+        redirect_uri: str,
+        verifier: str,
+        hd: str,
+    ) -> dict:
+        try:
+            prior = self.store.load_service(pid, service) if service else self.store.load(pid)
+        except TokenStoreError:
+            prior = None
+        try:
+            tok = await oauth.exchange_code(
+                self._http,
+                client_id=client_id,
+                client_secret=client_secret,
+                code=code,
+                redirect_uri=redirect_uri,
+                verifier=verifier,
+                old_refresh=prior.refresh_token if prior else "",
+            )
+            info = await oauth.userinfo(self._http, tok.access_token)
+        except oauth.OAuthError as e:
+            log.warning("google sign-in failed: %s", e.code)
+            raise GoogleError("Google sign-in failed.") from None
+        if hd:
+            got_hd = str(info.get("hd") or "").strip().lower()
+            got_email = str(info.get("email") or "").strip().lower()
+            if got_hd != hd and not got_email.endswith(f"@{hd}"):
+                await self._revoke_quietly(tok.refresh_token)
+                raise GoogleError(f"Please sign in with your @{hd} Google account.")
+        await self._store_grant(pid, tok, info, service, scopes)
+        log.info("google connected for profile %s%s", pid, f" ({service})" if service else " (identity)")
+        return self.status(pid)
+
+    async def _connect_relay(
+        self,
+        pid: str,
+        client_id: str,
+        client_secret: str,
+        service: str | None,
+        scopes: tuple[str, ...],
+        *,
+        on_auth_challenge: Callable[[dict[str, str]], object] | None = None,
+    ) -> dict:
+        pkce = oauth.new_pkce()
+        relay = self.relay_url
+        cfg_redirect = self.redirect_uri.strip()
+        init_redirect = cfg_redirect if cfg_redirect.startswith("https://") else f"{relay}/callback"
+        hd = self.allowed_hd
+        url = oauth.auth_url(client_id, init_redirect, pkce, scopes, include_granted=False, hd=hd)
+        app_label = oauth.SERVICE_LABELS.get(service or "", service or "Google Account")
+        try:
+            session = await oauth.create_relay_session(self._http, relay, auth_url=url, app_label=app_label)
+        except oauth.OAuthError as e:
+            log.warning("google QR relay session failed: %s", e.code)
+            raise GoogleError("Could not start phone Google sign-in.") from None
+
+        if on_auth_challenge is not None:
+            qr_image = qr.make_qr_data_uri(session.qr_url)
+            res = on_auth_challenge(
+                {
+                    "qr_url": session.qr_url,
+                    "qr_image": qr_image,
+                    "app_label": app_label,
+                }
+            )
+            if inspect.isawaitable(res):
+                await res
+
+        browser = self.oauth_browser
+        if browser and browser.lower() not in ("none", "off", "false", "0"):
+            oauth.open_oauth_browser(session.qr_url, browser)
+
+        try:
+            code = await oauth.poll_relay_session(
+                self._http,
+                relay,
+                session_id=session.session_id,
+                poll_secret=session.poll_secret,
+                expected_state=pkce.state,
+            )
+        except oauth.OAuthError as e:
+            msg = {
+                "denied": "Google sign-in was cancelled.",
+                "timeout": "Google sign-in timed out.",
+            }.get(e.code, "Google sign-in failed.")
+            raise GoogleError(msg) from None
+
+        return await self._finish_code_exchange(
+            pid,
+            client_id,
+            client_secret,
+            service,
+            scopes,
+            code,
+            session.callback_url or init_redirect,
+            pkce.verifier,
+            hd,
+        )
 
     async def _connect_screen(self, pid: str, client_id: str, client_secret: str,
                               service: str | None, scopes: tuple[str, ...]) -> dict:
@@ -204,7 +333,7 @@ class GoogleAccount:
 
         def ready(port: int) -> None:
             uri["v"] = loopback.redirect_uri(port, path) if want_port == 0 else self.redirect_uri
-            self._open_url(oauth.auth_url(client_id, uri["v"], pkce, scopes, include_granted=False, hd=hd))
+            self._open_auth_browser(oauth.auth_url(client_id, uri["v"], pkce, scopes, include_granted=False, hd=hd))
 
         try:
             code = await loopback.wait_for_code(pkce.state, port=want_port, path=path, on_ready=ready)
@@ -212,27 +341,17 @@ class GoogleAccount:
             raise GoogleError({"denied": "Google sign-in was cancelled.",
                                "timeout": "Google sign-in timed out.",
                                "port_busy": "Google sign-in could not start; the local port is busy."}[e.code]) from None
-        try:
-            prior = self.store.load_service(pid, service) if service else self.store.load(pid)
-        except TokenStoreError:
-            prior = None
-        try:
-            tok = await oauth.exchange_code(
-                self._http, client_id=client_id, client_secret=client_secret, code=code,
-                redirect_uri=uri["v"], verifier=pkce.verifier, old_refresh=prior.refresh_token if prior else "")
-            info = await oauth.userinfo(self._http, tok.access_token)
-        except oauth.OAuthError as e:
-            log.warning("google sign-in failed: %s", e.code)
-            raise GoogleError("Google sign-in failed.") from None
-        if hd:
-            got_hd = str(info.get("hd") or "").strip().lower()
-            got_email = str(info.get("email") or "").strip().lower()
-            if got_hd != hd and not got_email.endswith(f"@{hd}"):
-                await self._revoke_quietly(tok.refresh_token)
-                raise GoogleError(f"Please sign in with your @{hd} Google account.")
-        await self._store_grant(pid, tok, info, service, scopes)
-        log.info("google connected for profile %s%s", pid, f" ({service})" if service else " (identity)")
-        return self.status(pid)
+        return await self._finish_code_exchange(
+            pid,
+            client_id,
+            client_secret,
+            service,
+            scopes,
+            code,
+            uri["v"],
+            pkce.verifier,
+            hd,
+        )
 
     async def _store_grant(self, pid: str, tok, info: dict, service: str | None, requested: tuple[str, ...]) -> None:
         """Save an isolated per-service grant (or identity-only grant when ``service`` is None)."""

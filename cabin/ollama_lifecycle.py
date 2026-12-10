@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from typing import Any
+
+import httpx
 
 from .config import DEFAULT_OLLAMA_MODEL, Settings
 
@@ -53,11 +56,15 @@ class OllamaLifecycleManager:
         cfg: Settings,
         *,
         client: Any = None,
+        http_client: httpx.AsyncClient | None = None,
         default_keep_alive: int | str = "5m",
     ) -> None:
         self.cfg = cfg
         self._client = client
+        self._injected_client = client is not None
+        self._http_client = http_client
         self.keep_alive = _resolve_keep_alive(cfg, default_keep_alive)
+        self._decision_model = (cfg.get("DECISION_MODEL") or cfg.get("OLLAMA_DECISION_MODEL") or "").strip()
         self.models = configured_models(cfg)
         self._warmed: list[str] = []
         self._task: asyncio.Task[dict[str, bool]] | None = None
@@ -69,11 +76,53 @@ class OllamaLifecycleManager:
             self._client = AsyncClient(host=self.cfg.ollama_base_url())
         return self._client
 
+    def _is_decision_model(self, model: str) -> bool:
+        low = model.strip().lower()
+        return bool(
+            (self._decision_model and model == self._decision_model)
+            or low == "d3"
+            or low.startswith(("d3:", "d3-", "jev"))
+        )
+
+    async def _post_ollama(self, path: str, payload: dict[str, Any]) -> None:
+        base = self.cfg.ollama_base_url() if hasattr(self.cfg, "ollama_base_url") else "http://127.0.0.1:11434"
+        url = f"{base.rstrip('/')}{path}"
+        if self._http_client is not None:
+            r = await self._http_client.post(url, json=payload, timeout=30.0)
+            r.raise_for_status()
+            return
+        async with httpx.AsyncClient(timeout=30.0) as hc:
+            r = await hc.post(url, json=payload)
+            r.raise_for_status()
+
     async def _touch_model(self, client: Any, model: str, keep_alive: int | str) -> None:
         if "embed" in model.lower():
-            await client.embed(model=model, input="warmup", keep_alive=keep_alive)
-        else:
-            await client.generate(model=model, prompt="", keep_alive=keep_alive)
+            if self._http_client is not None:
+                await self._post_ollama(
+                    "/api/embed",
+                    {"model": model, "input": "warmup" if keep_alive != 0 else "", "keep_alive": keep_alive},
+                )
+            else:
+                await client.embed(model=model, input="warmup", keep_alive=keep_alive)
+            return
+        if self._is_decision_model(model) and (self._http_client is not None or not self._injected_client):
+            if keep_alive != 0:
+                await self._post_ollama(
+                    "/v1/systemone",
+                    {
+                        "model": model,
+                        "state": "warmup",
+                        "questions": {"ready": {"type": "noul", "instructions": "Is the model warmed up?"}},
+                    },
+                )
+            else:
+                with suppress(httpx.HTTPStatusError):
+                    await self._post_ollama("/api/generate", {"model": model, "keep_alive": 0})
+            return
+        if self._http_client is not None:
+            await self._post_ollama("/api/generate", {"model": model, "prompt": "", "keep_alive": keep_alive})
+            return
+        await client.generate(model=model, prompt="", keep_alive=keep_alive)
 
     async def prewarm(self) -> dict[str, bool]:
         """Pre-warm configured models in Ollama memory with ``self.keep_alive``."""
@@ -97,19 +146,21 @@ class OllamaLifecycleManager:
     async def unload(self) -> dict[str, bool]:
         """Explicitly unload active models via ``keep_alive=0`` so GPU memory is freed."""
         targets = list(dict.fromkeys([*self.models, *self._warmed]))
-        results: dict[str, bool] = {}
         if not targets:
-            return results
+            return {}
         client = self._get_client()
-        for model in targets:
+
+        async def _unload_one(model: str) -> tuple[str, bool]:
             try:
                 await self._touch_model(client, model, 0)
-                results[model] = True
+                return model, True
             except Exception as exc:  # noqa: BLE001
                 log.debug("ollama unload skipped for %s: %s", model, exc)
-                results[model] = False
+                return model, False
+
+        pairs = await asyncio.gather(*(_unload_one(m) for m in targets))
         self._warmed.clear()
-        return results
+        return dict(pairs)
 
     def start_background(self) -> asyncio.Task[dict[str, bool]] | None:
         """Schedule asynchronous background pre-warming if Ollama is active."""
@@ -123,11 +174,7 @@ class OllamaLifecycleManager:
         """Cancel any in-flight warmup and unload models cleanly on shutdown."""
         if self._task is not None and not self._task.done():
             self._task.cancel()
-            try:
+            with suppress(asyncio.CancelledError, Exception):
                 await self._task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                log.debug("ollama prewarm task error on cancel: %s", exc)
         self._task = None
         await self.unload()

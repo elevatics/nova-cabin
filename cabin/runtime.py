@@ -56,7 +56,7 @@ class Runtime:
     def shutdown(self) -> None:
         fut = asyncio.run_coroutine_threadsafe(self.engine.stop(), self.loop)
         try:
-            fut.result(3)
+            fut.result(10)
         except Exception:                                # noqa: BLE001
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)

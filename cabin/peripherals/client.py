@@ -133,3 +133,9 @@ class PeripheralClient:
     async def get_camera_frame(self) -> bytes:
         resp = await self._request("GET", "/api/camera/frame", headers=self.auth_headers(), timeout=5.0)
         return bytes(resp.content)
+
+    async def camera_start(self) -> dict[str, Any]:
+        return (await self._request("POST", "/api/camera/start", headers=self.auth_headers(), timeout=5.0)).json()
+
+    async def camera_stop(self) -> dict[str, Any]:
+        return (await self._request("POST", "/api/camera/stop", headers=self.auth_headers(), timeout=5.0)).json()

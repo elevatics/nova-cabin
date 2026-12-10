@@ -167,6 +167,30 @@ def create_app(
         stabilizer = PrefixStabilizer()
         last_partial_bytes = 0
         min_partial_step = int(0.4 * BYTES_PER_S)
+        partial_task: asyncio.Task[None] | None = None
+
+        async def _emit_partial(snapshot: bytes, active_kind: str, active_lang: str) -> None:
+            try:
+                raw_partial = await _transcribe(active_kind, snapshot, language=active_lang)
+                stable = stabilizer.update(raw_partial)
+                if stable:
+                    await ws.send_json({"type": "partial", "text": stable, "model": active_kind})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("ws_stt partial failed", exc_info=True)
+
+        async def _cancel_partial() -> None:
+            nonlocal partial_task
+            if partial_task is not None and not partial_task.done():
+                partial_task.cancel()
+                try:
+                    await partial_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    log.debug("ws_stt partial cleanup ignored", exc_info=True)
+            partial_task = None
 
         try:
             while True:
@@ -177,12 +201,12 @@ def create_app(
                     chunk = msg["bytes"]
                     if chunk:
                         pcm_buf.extend(chunk)
-                        if len(pcm_buf) - last_partial_bytes >= min_partial_step:
+                        if (
+                            len(pcm_buf) - last_partial_bytes >= min_partial_step
+                            and (partial_task is None or partial_task.done())
+                        ):
                             last_partial_bytes = len(pcm_buf)
-                            raw_partial = await _transcribe(kind, bytes(pcm_buf), language=language)
-                            stable = stabilizer.update(raw_partial)
-                            if stable:
-                                await ws.send_json({"type": "partial", "text": stable, "model": kind})
+                            partial_task = asyncio.create_task(_emit_partial(bytes(pcm_buf), kind, language))
                 elif msg.get("text") is not None:
                     cmd: dict[str, Any] = json.loads(msg["text"])
                     op = cmd.get("type")
@@ -191,11 +215,13 @@ def create_app(
                         language = str(cmd.get("language") or language)
                         await ws.send_json({"type": "configured", "model": kind, "language": language})
                     elif op == "reset":
+                        await _cancel_partial()
                         pcm_buf.clear()
                         stabilizer = PrefixStabilizer()
                         last_partial_bytes = 0
                         await ws.send_json({"type": "reset_ok"})
                     elif op == "finish":
+                        await _cancel_partial()
                         t0 = time.monotonic()
                         text = await _transcribe(kind, bytes(pcm_buf), language=language)
                         audio_s = round(len(pcm_buf) / BYTES_PER_S, 3)
@@ -215,6 +241,8 @@ def create_app(
         except ValueError as exc:
             await ws.send_json({"type": "error", "detail": str(exc)})
             await ws.close(code=1008)
+        finally:
+            await _cancel_partial()
 
     return app
 

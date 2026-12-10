@@ -8,10 +8,16 @@ Shares the exact security contract of ``cabin/server/app.py``:
 """
 import asyncio
 import base64
+import glob
+import importlib.util
 import json
 import logging
+import socket
 import sys
+import threading
 import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -50,76 +56,421 @@ def config_problem(
     return ""
 
 
+_GPSD_WATCH_CMD = b'?WATCH={"enable":true,"json":true}\n'
+_GPS_STALE_S = 15.0
+
+
 def _sanitize_faceid(payload: dict[str, Any]) -> dict[str, Any]:
     """Ensure biometric template payloads never leave the peripheral boundary."""
     return {k: v for k, v in (payload or {}).items() if str(k).lower() not in _FORBIDDEN_BIOMETRIC_KEYS}
 
 
-class LocalPeripheralProvider:
-    """Default on-host hardware adapter with graceful degradation when devices are absent."""
+def parse_gpsd_line(raw: str) -> dict[str, Any] | None:
+    """Parse one JSON line from ``gpsd`` (``TPV`` fix or ``SKY`` satellite summary)."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    cls = doc.get("class")
+    if cls == "TPV":
+        try:
+            mode = int(doc.get("mode") or 0)
+        except (TypeError, ValueError):
+            mode = 0
+        lat = doc.get("lat")
+        lon = doc.get("lon")
+        if mode >= 2 and lat is not None and lon is not None:
+            speed = doc.get("speed")
+            speed_kmh = round(float(speed) * 3.6, 2) if speed is not None else 0.0
+            track = doc.get("track")
+            heading_deg = float(track) if track is not None else None
+            eph = doc.get("eph")
+            if eph is None:
+                epx, epy = doc.get("epx"), doc.get("epy")
+                if epx is not None or epy is not None:
+                    eph = max(float(epx or 0.0), float(epy or 0.0))
+            return {
+                "class": "TPV",
+                "fix_ok": True,
+                "fix_mode": mode,
+                "lat": float(lat),
+                "lon": float(lon),
+                "speed_kmh": speed_kmh,
+                "heading_deg": heading_deg,
+                "accuracy_m": float(eph) if eph is not None else None,
+            }
+        return {"class": "TPV", "fix_ok": False, "fix_mode": mode}
+    if cls == "SKY":
+        sats = doc.get("satellites")
+        used = doc.get("uSat")
+        if used is None and isinstance(sats, list):
+            used = sum(1 for s in sats if isinstance(s, dict) and s.get("used"))
+        total = doc.get("nSat")
+        if total is None and isinstance(sats, list):
+            total = len(sats)
+        return {
+            "class": "SKY",
+            "satellites": int(used) if used is not None else None,
+            "satellites_total": int(total) if total is not None else None,
+        }
+    return None
 
-    def __init__(self, *, gps_device: str = "", camera_index: int = 0) -> None:
+
+class LocalPeripheralProvider:
+    """Default on-host hardware adapter reading live ``gpsd``, F455 USB, and warm UVC camera."""
+
+    def __init__(
+        self,
+        *,
+        gps_device: str = "",
+        camera_index: int = 0,
+        gpsd_host: str = "127.0.0.1",
+        gpsd_port: int = 2947,
+        start_gpsd: bool = True,
+        camera_idle_s: float = 60.0,
+        f455_glob_fn: Callable[[str], list[str]] | None = None,
+        camera_glob_fn: Callable[[str], list[str]] | None = None,
+        video_capture_factory: Callable[[Any], Any] | None = None,
+    ) -> None:
         self.gps_device = gps_device
         self.camera_index = camera_index
+        self.gpsd_host = gpsd_host
+        self.gpsd_port = gpsd_port
+        self._camera_idle_s = max(1.0, float(camera_idle_s))
+        self._f455_glob = f455_glob_fn or glob.glob
+        self._camera_glob = camera_glob_fn or glob.glob
+        self._video_capture_factory = video_capture_factory
 
-    def status(self) -> dict[str, Any]:
-        cv2_ok = False
-        try:
-            import cv2  # noqa: F401
-
-            cv2_ok = True
-        except ImportError:
-            cv2_ok = False
-        return {
-            "ok": True,
-            "gps": {"available": False, "source": "gpsd"},
-            "faceid": self.faceid_status(),
-            "camera": {"available": cv2_ok, "index": self.camera_index},
-            "audio": {"available": True, "sample_rate": 16000, "channels": 1},
-        }
-
-    def gps_fix(self) -> dict[str, Any]:
-        return {
+        self._stop = threading.Event()
+        self._gps_lock = threading.Lock()
+        self._gps_state: dict[str, Any] = {
             "lat": None,
             "lon": None,
             "speed_kmh": None,
             "heading_deg": None,
+            "accuracy_m": None,
+            "satellites": None,
+            "satellites_total": None,
+            "fix_mode": 0,
             "fix_ok": False,
-            "ts": time.time(),
+            "gpsd_connected": False,
+            "tpv_mono": 0.0,
+            "ts": 0.0,
         }
 
+        self._cam_lock = threading.Lock()
+        self._cap: Any = None
+        self._cap_source: str | int | None = None
+        self._cap_last_used = 0.0
+        self._cap_pinned = False
+
+        self._gps_thread: threading.Thread | None = None
+        self._reaper_thread: threading.Thread | None = None
+        if start_gpsd:
+            self._gps_thread = threading.Thread(target=self._gpsd_loop, name="periph-gpsd", daemon=True)
+            self._gps_thread.start()
+
+    def _apply_gpsd_event(self, ev: dict[str, Any]) -> None:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._gps_lock:
+            self._gps_state["gpsd_connected"] = True
+            self._gps_state["ts"] = now_wall
+            cls = ev.get("class")
+            if cls == "TPV":
+                self._gps_state["fix_mode"] = ev.get("fix_mode", 0)
+                if ev.get("fix_ok"):
+                    self._gps_state["fix_ok"] = True
+                    self._gps_state["tpv_mono"] = now_mono
+                    self._gps_state["lat"] = ev.get("lat")
+                    self._gps_state["lon"] = ev.get("lon")
+                    self._gps_state["speed_kmh"] = ev.get("speed_kmh")
+                    self._gps_state["heading_deg"] = ev.get("heading_deg")
+                    self._gps_state["accuracy_m"] = ev.get("accuracy_m")
+                else:
+                    self._gps_state["fix_ok"] = False
+            elif cls == "SKY":
+                if ev.get("satellites") is not None:
+                    self._gps_state["satellites"] = ev["satellites"]
+                if ev.get("satellites_total") is not None:
+                    self._gps_state["satellites_total"] = ev["satellites_total"]
+
+    def _gpsd_loop(self) -> None:
+        while not self._stop.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock = socket.create_connection((self.gpsd_host, self.gpsd_port), timeout=5.0)
+                sock.settimeout(5.0)
+                sock.sendall(_GPSD_WATCH_CMD)
+                with self._gps_lock:
+                    self._gps_state["gpsd_connected"] = True
+                buf = ""
+                while not self._stop.is_set():
+                    try:
+                        chunk = sock.recv(4096)
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        ev = parse_gpsd_line(line)
+                        if ev is not None:
+                            self._apply_gpsd_event(ev)
+            except OSError:
+                pass
+            finally:
+                with self._gps_lock:
+                    self._gps_state["gpsd_connected"] = False
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.close()
+            self._stop.wait(2.0)
+
+    def _fresh_gps_snapshot(self) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        with self._gps_lock:
+            snap = dict(self._gps_state)
+        if snap["fix_ok"] and (now_mono - float(snap.get("tpv_mono") or 0.0)) > _GPS_STALE_S:
+            snap["fix_ok"] = False
+        return snap
+
+    def _resolve_camera_source(self) -> str | int:
+        for pat in (
+            "/dev/v4l/by-id/*Logi*video-index0",
+            "/dev/v4l/by-id/*Webcam*video-index0",
+            "/dev/v4l/by-id/*C920*video-index0",
+        ):
+            hits = sorted(self._camera_glob(pat))
+            if hits:
+                return hits[0]
+        return self.camera_index
+
+    def _open_capture_unlocked(self) -> Any:
+        if self._cap is not None and self._cap.isOpened():
+            return self._cap
+        if self._cap is not None:
+            with suppress(Exception):
+                self._cap.release()
+            self._cap = None
+        factory = self._video_capture_factory
+        if factory is None:
+            import cv2
+
+            factory = cv2.VideoCapture
+        src = self._resolve_camera_source()
+        cap = factory(src)
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                with suppress(Exception):
+                    cap.release()
+            return None
+        self._cap = cap
+        self._cap_source = src
+        self._cap_last_used = time.monotonic()
+        if self._reaper_thread is None or not self._reaper_thread.is_alive():
+            self._reaper_thread = threading.Thread(target=self._camera_reaper_loop, name="periph-cam-idle", daemon=True)
+            self._reaper_thread.start()
+        return cap
+
+    def _camera_reaper_loop(self) -> None:
+        while not self._stop.wait(5.0):
+            with self._cam_lock:
+                if self._cap is None or self._cap_pinned:
+                    continue
+                if (time.monotonic() - self._cap_last_used) >= self._camera_idle_s:
+                    with suppress(Exception):
+                        self._cap.release()
+                    self._cap = None
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._cam_lock:
+            self._cap_pinned = False
+            if self._cap is not None:
+                with suppress(Exception):
+                    self._cap.release()
+                self._cap = None
+
+    def status(self) -> dict[str, Any]:
+        gps = self._fresh_gps_snapshot()
+        fix_ok = bool(gps["fix_ok"])
+        gpsd_up = bool(gps["gpsd_connected"] or fix_ok)
+        sats = gps.get("satellites")
+        sats_tot = gps.get("satellites_total")
+        mode = int(gps.get("fix_mode") or 0)
+        sat_str = f"{sats}/{sats_tot} sats" if (sats is not None and sats_tot is not None) else (
+            f"{sats} sats" if sats is not None else ""
+        )
+        if fix_ok:
+            prefix = "3D fix" if mode >= 3 else "2D fix"
+            gps_detail = f"{prefix} ({sat_str})" if sat_str else prefix
+        elif gpsd_up:
+            gps_detail = f"gpsd connected ({sat_str})" if sat_str else "gpsd connected (waiting for fix)"
+        else:
+            gps_detail = "gpsd unavailable"
+
+        cam_available = False
+        if self._video_capture_factory is not None:
+            cam_available = True
+        else:
+            try:
+                import cv2  # noqa: F401
+
+                cam_available = True
+            except ImportError:
+                cam_available = False
+        with self._cam_lock:
+            cam_active = self._cap is not None and bool(self._cap.isOpened())
+            cam_src = self._cap_source if self._cap_source is not None else self._resolve_camera_source()
+        return {
+            "ok": True,
+            "gps": {
+                "available": gpsd_up,
+                "fix_ok": fix_ok,
+                "satellites": sats,
+                "satellites_total": sats_tot,
+                "source": "gpsd",
+                "detail": gps_detail,
+            },
+            "faceid": self.faceid_status(),
+            "camera": {"available": cam_available, "active": cam_active, "index": self.camera_index, "source": str(cam_src)},
+            "audio": {"available": True, "sample_rate": 16000, "channels": 1},
+        }
+
+    def gps_fix(self) -> dict[str, Any]:
+        snap = self._fresh_gps_snapshot()
+        return {
+            "lat": snap["lat"] if snap["fix_ok"] else None,
+            "lon": snap["lon"] if snap["fix_ok"] else None,
+            "speed_kmh": snap["speed_kmh"] if snap["fix_ok"] else None,
+            "heading_deg": snap["heading_deg"] if snap["fix_ok"] else None,
+            "accuracy_m": snap["accuracy_m"] if snap["fix_ok"] else None,
+            "satellites": snap["satellites"],
+            "satellites_total": snap["satellites_total"],
+            "fix_ok": bool(snap["fix_ok"]),
+            "source": "gpsd",
+            "ts": snap["ts"] or time.time(),
+        }
+
+    def _f455_devices(self) -> list[str]:
+        for pat in (
+            "/dev/v4l/by-id/usb-Intel_Intel_F45*-video-index0",
+            "/dev/serial/by-id/*Intel*F45*",
+        ):
+            hits = sorted(self._f455_glob(pat))
+            if hits:
+                return hits
+        return []
+
     def faceid_status(self) -> dict[str, Any]:
+        hits = self._f455_devices()
+        sdk_ok = importlib.util.find_spec("rsid_py") is not None
+        if hits:
+            suffix = "SDK ok" if sdk_ok else "USB detected"
+            return {
+                "available": True,
+                "backend": "f455",
+                "device": hits[0],
+                "sdk_ready": sdk_ok,
+                "detail": f"F455 connected ({suffix}; templates stay on device)",
+            }
         return {
             "available": False,
             "backend": "f455",
-            "detail": "F455 RPC idle (template matching stays on device)",
+            "device": "",
+            "sdk_ready": sdk_ok,
+            "detail": "F455 USB device not detected",
         }
 
     def faceid_authenticate(self, timeout_s: float = 5.0) -> dict[str, Any]:
-        _ = timeout_s
+        hits = self._f455_devices()
+        if hits:
+            try:
+                from driveos.biometrics.f455 import F455Client
+
+                res = F455Client().authenticate(timeout_s)
+                matched = bool(getattr(res, "matched", False))
+                spoof = bool(getattr(res, "spoof_detected", False))
+                avail = bool(getattr(res, "available", True))
+                status_word = str(getattr(res, "status", "") or "")
+                return _sanitize_faceid(
+                    {
+                        "authenticated": matched and not spoof,
+                        "driver_id": getattr(res, "user_id", None) if matched else None,
+                        "confidence": 1.0 if matched else 0.0,
+                        "spoof_detected": spoof,
+                        "available": avail,
+                        "status": status_word or ("Success" if matched else "Timeout"),
+                        "reason": "matched" if (matched and not spoof) else (status_word.lower() or "not_matched"),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("F455 SDK authenticate unavailable: %s", exc)
         return {
             "authenticated": False,
             "driver_id": None,
             "confidence": 0.0,
+            "spoof_detected": False,
+            "available": bool(hits),
+            "status": "Unavailable",
             "reason": "f455_unavailable",
         }
+
+    def camera_start(self) -> dict[str, Any]:
+        with self._cam_lock:
+            cap = self._open_capture_unlocked()
+            if cap is None:
+                return {"ok": False, "active": False, "source": ""}
+            self._cap_pinned = True
+            self._cap_last_used = time.monotonic()
+            with suppress(Exception):
+                cap.read()
+            return {"ok": True, "active": True, "source": str(self._cap_source)}
+
+    def camera_stop(self) -> dict[str, Any]:
+        with self._cam_lock:
+            self._cap_pinned = False
+            if self._cap is not None:
+                with suppress(Exception):
+                    self._cap.release()
+                self._cap = None
+        return {"ok": True, "active": False}
 
     def camera_frame_jpeg(self) -> bytes | None:
         try:
             import cv2
         except ImportError:
-            return None
-        cap = cv2.VideoCapture(self.camera_index)
-        if not cap.isOpened():
-            return None
-        try:
+            if self._video_capture_factory is None:
+                return None
+            cv2 = None  # type: ignore[assignment]
+        with self._cam_lock:
+            cap = self._open_capture_unlocked()
+            if cap is None:
+                return None
+            self._cap_last_used = time.monotonic()
             ok, frame = cap.read()
             if not ok or frame is None:
-                return None
-            ok_enc, buf = cv2.imencode(".jpg", frame)
-            return bytes(buf.tobytes()) if ok_enc else None
-        finally:
-            cap.release()
+                with suppress(Exception):
+                    cap.release()
+                self._cap = None
+                cap = self._open_capture_unlocked()
+                if cap is None:
+                    return None
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    return None
+            self._cap_last_used = time.monotonic()
+        if isinstance(frame, (bytes, bytearray)):
+            return bytes(frame)
+        ok_enc, buf = cv2.imencode(".jpg", frame)
+        return bytes(buf.tobytes()) if ok_enc else None
 
     def read_audio_chunk(self) -> bytes | None:
         return None
@@ -142,7 +493,16 @@ def create_app(
     from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
     from fastapi.responses import JSONResponse, Response
 
-    app = FastAPI(title="Nova Peripheral Bridge", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            closer = getattr(provider, "close", None)
+            if callable(closer):
+                await asyncio.to_thread(closer)
+
+    app = FastAPI(title="Nova Peripheral Bridge", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.provider = provider
     app.state.audio_enabled = audio_enabled
 
@@ -229,6 +589,20 @@ def create_app(
             return JSONResponse({"mime": "image/jpeg", "data_b64": base64.b64encode(jpg).decode("ascii")})
         return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/camera/start")
+    async def camera_start(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        res = await asyncio.to_thread(provider.camera_start)
+        if not res.get("ok"):
+            raise HTTPException(status_code=503, detail="camera_unavailable")
+        return JSONResponse(res)
+
+    @app.post("/api/camera/stop")
+    async def camera_stop(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        res = await asyncio.to_thread(provider.camera_stop)
+        return JSONResponse(res)
+
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket):
         claims = await check_ws(ws)
@@ -298,5 +672,8 @@ def run_daemon(
     ssl_kw: dict[str, Any] = {}
     if cert_path and key_path:
         ssl_kw = {"ssl_certfile": cert_path, "ssl_keyfile": key_path}
-    uvicorn.run(app, host=bind_host, port=bind_port, access_log=False, log_level="info", **ssl_kw)
+    try:
+        uvicorn.run(app, host=bind_host, port=bind_port, access_log=False, log_level="info", **ssl_kw)
+    finally:
+        provider.close()
     return 0

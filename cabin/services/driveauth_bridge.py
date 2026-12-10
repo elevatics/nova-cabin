@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 
 from .. import audio
@@ -92,17 +93,70 @@ class RemoteAuthResult:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class RemoteFaceScan:
+    """Synchronous F455 scan result matching ``driveos.biometrics.f455`` for ``presence``."""
+
+    matched: bool
+    user_id: str | None
+    spoof_detected: bool
+    available: bool
+    status: str = ""
+    confidence: float = 0.0
+    reason: str = ""
+
+
 class RemoteFaceClient:
     """F455 RPC client forwarding status & auth checks to ``nova peripheral-daemon``."""
 
-    def __init__(self, client: PeripheralClient) -> None:
+    def __init__(self, client: PeripheralClient, *, sync_client: Any = None) -> None:
         self.client = client
+        self._sync_client = sync_client
 
     async def status(self) -> dict[str, Any]:
         return await self.client.faceid_status()
 
-    async def authenticate(self, timeout_s: float = 5.0) -> dict[str, Any]:
+    async def authenticate_async(self, timeout_s: float = 5.0) -> dict[str, Any]:
         return await self.client.faceid_authenticate(timeout_s=timeout_s)
+
+    def authenticate(self, timeout_s: float = 5.0) -> RemoteFaceScan:
+        """Synchronous RPC used via ``asyncio.to_thread`` by ``F455Identity.check``."""
+        url = f"{self.client.base_url}/api/faceid/authenticate"
+        headers = self.client.auth_headers()
+        req_timeout = max(5.0, float(timeout_s) + 2.0)
+        try:
+            if self._sync_client is not None:
+                resp = self._sync_client.post(url, headers=headers, json={"timeout_s": timeout_s}, timeout=req_timeout)
+            else:
+                verify: str | bool = self.client.tls_ca or True
+                resp = httpx.post(url, headers=headers, json={"timeout_s": timeout_s}, verify=verify, timeout=req_timeout)
+            resp.raise_for_status()
+            res = resp.json() if resp.content else {}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 sync authenticate failed: %s", exc)
+            return RemoteFaceScan(
+                matched=False,
+                user_id=None,
+                spoof_detected=False,
+                available=False,
+                status="Unavailable",
+                reason=type(exc).__name__,
+            )
+        auth_ok = bool(res.get("authenticated"))
+        spoof = bool(res.get("spoof_detected"))
+        reason = str(res.get("reason") or ("matched" if auth_ok else "not_matched"))
+        status_word = str(res.get("status") or ("Success" if auth_ok else ("Unavailable" if "unavailable" in reason else "Timeout")))
+        avail = bool(res.get("available", "unavailable" not in reason.lower()))
+        uid = res.get("driver_id")
+        return RemoteFaceScan(
+            matched=auth_ok and not spoof,
+            user_id=str(uid) if (auth_ok and uid is not None) else None,
+            spoof_detected=spoof,
+            available=avail,
+            status=status_word,
+            confidence=float(res.get("confidence") or 0.0),
+            reason=reason,
+        )
 
 
 class RemoteFaceVerifier:
@@ -118,7 +172,7 @@ class RemoteFaceVerifier:
 
     async def verify(self, timeout_s: float = 5.0) -> RemoteAuthResult:
         try:
-            res = await self.client.authenticate(timeout_s=timeout_s)
+            res = await self.client.authenticate_async(timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001
             log.warning("remote F455 authenticate failed: %s", exc)
             return RemoteAuthResult(

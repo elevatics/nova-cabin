@@ -411,6 +411,16 @@ class AssistantController(QObject):
     def toggleVehiclePanel(self) -> None:
         self.actionTriggered.emit("vss_panel_toggle", {})
 
+    @Slot(str)
+    def copyText(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(clean)
+        self.toast.emit("Copied sign-in URL")
+
     @Slot(str, "QVariantMap")
     def vssAction(self, action: str, payload: dict) -> None:
         self.actionTriggered.emit("vss_action", {"action": action, **dict(payload or {})})

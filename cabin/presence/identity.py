@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 
@@ -60,6 +61,8 @@ class F455Identity:
             return UNAVAILABLE
         try:
             res = await asyncio.wait_for(asyncio.to_thread(client.authenticate, timeout_s), timeout_s + 2.0)
+            if inspect.isawaitable(res):
+                res = await asyncio.wait_for(res, timeout_s + 2.0)
         except Exception:
             log.debug("F455 presence check failed", exc_info=True)
             self.available = False

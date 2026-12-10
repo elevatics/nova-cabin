@@ -422,6 +422,7 @@ class Listener:
 
 def build_listener(settings: Settings, engine: ListenerEngine, *,
                    stt: TranscribeCppSTTService | ParakeetCppSTTService | None = None,
+                   stt_provider: object | None = None,
                    final_timeout_s: float = FINAL_TIMEOUT_S, fallback: Callable[[bytes], str] | None = None,
                    on_failure: Callable[[Listener], None] | None = None,
                    on_turn_audio: Callable[[bytes], object] | None = None,
@@ -444,7 +445,19 @@ def build_listener(settings: Settings, engine: ListenerEngine, *,
             )
 
         if stt is None:
-            if pref in ("parakeet", "cuda_cohere", "cuda_nemotron") and fallback is not None:
+            if (
+                pref in ("cuda_cohere", "cuda_nemotron")
+                and stt_provider is not None
+                and getattr(stt_provider, "_base_url", None)
+            ):
+                from .stt_cuda_service import CudaStreamingSTTService
+
+                stt = CudaStreamingSTTService(
+                    stt_provider,
+                    vocabulary=_vocabulary,
+                    on_turn_audio=on_turn_audio,
+                )
+            elif pref in ("parakeet", "cuda_cohere", "cuda_nemotron") and fallback is not None:
                 stt = _parakeet_primary()
             else:
                 stt = TranscribeCppSTTService.from_settings(settings, vocabulary=_vocabulary)

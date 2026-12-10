@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 import statistics
 import time
 from collections import deque
@@ -46,39 +47,77 @@ def _fix_from_remote_payload(payload: dict) -> GpsFix | None:
     )
 
 
-async def remote_gps_stream(client: PeripheralClient, *, poll_s: float = 1.0):
-    """Stream GPS fixes from ``PERIPHERAL_URL`` (``/ws/gps`` first, falling back to ``/api/gps``)."""
-    try:
-        import websockets
-
-        ws_uri = client.ws_url("/ws/gps")
-        hdr = client.auth_headers()
-        try:
-            conn_ctx = websockets.connect(ws_uri, additional_headers=hdr, open_timeout=4)
-        except TypeError:
-            conn_ctx = websockets.connect(ws_uri, extra_headers=hdr, open_timeout=4)
-        async with conn_ctx as ws:
-            async for raw in ws:
-                fix = _fix_from_remote_payload(json.loads(raw))
-                if fix is not None:
-                    yield fix
-            return
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        log.debug("remote GPS websocket unavailable (%s); falling back to /api/gps polling", exc)
+async def remote_gps_stream(
+    client: PeripheralClient,
+    *,
+    poll_s: float = 1.0,
+    initial_backoff_s: float = 1.0,
+    max_backoff_s: float = 30.0,
+    ping_interval: float = 20.0,
+    ping_timeout: float = 20.0,
+    ws_connect: Callable[..., object] | None = None,
+    sleep: Callable[[float], object] = asyncio.sleep,
+):
+    """Hold a persistent ``/ws/gps`` connection open with backoff and ``/api/gps`` fallback."""
+    backoff = max(0.05, float(initial_backoff_s))
+    ws_uri = client.ws_url("/ws/gps")
+    ssl_ctx = ssl.create_default_context(cafile=client.tls_ca) if (ws_uri.startswith("wss://") and client.tls_ca) else None
 
     while True:
+        disconnected_after_open = False
+        try:
+            connect_fn = ws_connect
+            if connect_fn is None:
+                import websockets
+
+                connect_fn = websockets.connect
+            hdr = client.auth_headers()
+            ws_kw: dict[str, object] = {
+                "open_timeout": 5.0,
+                "ping_interval": ping_interval,
+                "ping_timeout": ping_timeout,
+            }
+            if ssl_ctx is not None:
+                ws_kw["ssl"] = ssl_ctx
+            try:
+                conn_ctx = connect_fn(ws_uri, additional_headers=hdr, **ws_kw)
+            except TypeError:
+                conn_ctx = connect_fn(ws_uri, extra_headers=hdr, **ws_kw)
+            async with conn_ctx as ws:  # type: ignore[union-attr]
+                backoff = max(0.05, float(initial_backoff_s))
+                async for raw in ws:
+                    disconnected_after_open = True
+                    try:
+                        payload = json.loads(raw)
+                    except ValueError:
+                        continue
+                    fix = _fix_from_remote_payload(payload)
+                    if fix is not None:
+                        yield fix
+                disconnected_after_open = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote GPS websocket %s (%s)", "disconnected" if disconnected_after_open else "unavailable", exc)
+
+        # If WS couldn't open (e.g. non-WS proxy/transport), try HTTP /api/gps before backoff sleep.
+        http_ok = False
         try:
             payload = await client.get_gps()
+            http_ok = True
             fix = _fix_from_remote_payload(payload)
             if fix is not None:
                 yield fix
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            log.debug("remote GPS /api/gps poll failed: %s", exc)
-        await asyncio.sleep(poll_s)
+            log.debug("remote GPS /api/gps fallback failed: %s", exc)
+
+        delay = poll_s if http_ok else backoff
+        if not http_ok:
+            backoff = min(float(max_backoff_s), backoff * 2.0)
+        if delay > 0:
+            await sleep(delay)  # type: ignore[misc]
 
 BADGES = {"fix": "Live GPS", "no_fix": "Searching for GPS", "sim": "Simulated position",
           "last": "Last known position", "off": "GPS off - simulated position"}
@@ -375,8 +414,8 @@ class GpsFeed:
         ref = max(self._last_fix if self._last_fix is not None else self._t0, self._t0)
         if now - ref > self.timeout_s and self.vehicle.fix_state not in ("sim", "last"):
             self._to_sim()
-        holding_gpsd = self._auto and self._cur_spec == "gpsd"
-        if self._cons and not self._cons.done() and not holding_gpsd and now - max(self._cand_t0, self._last_fix or 0.0) > self.timeout_s:
+        holding = (self._auto and self._cur_spec == "gpsd") or self._cur_spec == "peripheral"
+        if self._cons and not self._cons.done() and not holding and now - max(self._cand_t0, self._last_fix or 0.0) > self.timeout_s:
             self._cons.cancel()
         if self._dirty and now - self._last_emit >= EMIT_INTERVAL_S:
             self._publish(now, self._last_obj)

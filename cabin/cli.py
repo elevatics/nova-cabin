@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -450,6 +451,34 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return doc.exit_code(checks)
 
 
+def _run_with_signal_forwarding(cmd: list[str]) -> int:
+    """Spawn ``cmd``, forward SIGINT/SIGTERM to the child so clean shutdown runs, and wait for exit."""
+    proc = subprocess.Popen(cmd)
+    prev_handlers: dict[int, Any] = {}
+
+    def _forward(signum: int, _frame: object) -> None:
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+    can_signal = signal.getsignal(signal.SIGINT) is not None
+    try:
+        if can_signal:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev_handlers[sig] = signal.signal(sig, _forward)
+                except ValueError:
+                    # Non-main thread (e.g. threadpool test runner): skip handler installation.
+                    pass
+        while True:
+            try:
+                return int(proc.wait())
+            except InterruptedError:
+                continue
+    finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="nova", description="Nova Cabin unified CLI")
     ap.add_argument("--env", type=Path, default=ROOT / ".env", help="path to .env file")
@@ -485,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd = [sys.executable, str(ROOT / "main.py"), *rest]
         if "--env" not in rest and args.env != ROOT / ".env":
             cmd.extend(["--env", str(args.env)])
-        return subprocess.run(cmd, check=False).returncode
+        return _run_with_signal_forwarding(cmd)
     if args.cmd == "setup":
         return subprocess.run(["bash", str(ROOT / "setup.sh"), *rest], check=False).returncode
     if args.cmd == "doctor":

@@ -5,14 +5,22 @@ appear in a log line, an exception message or a ``repr``; an ``OAuthError`` carr
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import logging
 import secrets
+import shlex
+import shutil
+import subprocess
 import time
+import webbrowser
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
 import httpx
+
+log = logging.getLogger("google.oauth")
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -262,3 +270,151 @@ def has_scope(granted: tuple[str, ...], scope: str) -> bool:
 
 def missing_scopes(granted: tuple[str, ...], required: tuple[str, ...] = DEFAULT_SCOPES) -> list[str]:
     return [s for s in required if not has_scope(granted, s)]
+
+
+def open_oauth_browser(url: str, browser: str = "") -> bool:
+    """Open ``url`` using ``OAUTH_BROWSER`` (none/off/false/0 skips; name or CLI cmd; else Qt/system default)."""
+    choice = (browser or "").strip()
+    low = choice.lower()
+    if low in ("none", "off", "false", "0"):
+        return False
+    if choice:
+        try:
+            parts = shlex.split(choice)
+        except ValueError:
+            parts = [choice]
+        if len(parts) == 1:
+            try:
+                ctrl = webbrowser.get(parts[0])
+                if ctrl.open(url):
+                    return True
+            except webbrowser.Error:
+                pass
+        exe = shutil.which(parts[0]) if parts else None
+        if exe:
+            try:
+                subprocess.Popen(
+                    [exe, *parts[1:], url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except OSError:
+                log.debug("failed to launch OAUTH_BROWSER=%s", parts[0], exc_info=True)
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices, QGuiApplication
+
+        if QGuiApplication.instance() is not None:
+            return bool(QDesktopServices.openUrl(QUrl(url)))
+    except ImportError:
+        pass
+    return bool(webbrowser.open(url))
+
+
+@dataclass(frozen=True)
+class RelaySession:
+    """Ephemeral QR sign-in relay session created by ``GOOGLE_OAUTH_RELAY_URL``."""
+
+    session_id: str
+    poll_secret: str = field(repr=False)
+    qr_url: str
+    callback_url: str
+
+
+async def create_relay_session(
+    http: httpx.AsyncClient,
+    relay_url: str,
+    *,
+    auth_url: str,
+    app_label: str,
+) -> RelaySession:
+    """Create a QR relay session via ``POST {relay_url}/api/session``."""
+    base = (relay_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("relay_url cannot be empty")
+    try:
+        resp = await http.post(
+            f"{base}/api/session",
+            json={"auth_url": auth_url, "app_label": app_label},
+            headers={"Accept": "application/json"},
+            timeout=10.0,
+        )
+    except httpx.HTTPError:
+        raise OAuthError("network") from None
+    if resp.status_code >= 400:
+        raise OAuthError(_error_code(resp))
+    try:
+        body = resp.json()
+    except ValueError:
+        raise OAuthError("bad_response") from None
+    if not isinstance(body, dict):
+        raise OAuthError("bad_response")
+    sid = str(body.get("session_id") or "").strip()
+    secret = str(body.get("poll_secret") or "").strip()
+    qr = str(body.get("qr_url") or "").strip()
+    cb = str(body.get("callback_url") or "").strip()
+    if not (sid and secret and qr and cb):
+        raise OAuthError("bad_response")
+    return RelaySession(session_id=sid, poll_secret=secret, qr_url=qr, callback_url=cb)
+
+
+async def poll_relay_session(
+    http: httpx.AsyncClient,
+    relay_url: str,
+    *,
+    session_id: str,
+    poll_secret: str,
+    expected_state: str = "",
+    interval_s: float = 1.5,
+    timeout_s: float = 300.0,
+) -> str:
+    """Poll ``GET {relay_url}/api/poll/{session_id}`` until Google delivers a 1-time auth ``code``."""
+    base = (relay_url or "").strip().rstrip("/")
+    poll_url = f"{base}/api/poll/{session_id}"
+    headers = {"Authorization": f"Bearer {poll_secret}", "Accept": "application/json"}
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+
+    while True:
+        try:
+            resp = await http.get(poll_url, headers=headers, timeout=10.0)
+        except httpx.HTTPError:
+            raise OAuthError("network") from None
+
+        if resp.status_code in (404, 410):
+            raise OAuthError("timeout")
+        if resp.status_code in (401, 403):
+            raise OAuthError(f"http_{resp.status_code}")
+        if resp.status_code == 202:
+            if time.monotonic() >= deadline:
+                raise OAuthError("timeout")
+            await asyncio.sleep(interval_s)
+            continue
+        if resp.status_code >= 400:
+            raise OAuthError(_error_code(resp))
+
+        try:
+            body = resp.json() if resp.content else {}
+        except ValueError:
+            raise OAuthError("bad_response") from None
+        if not isinstance(body, dict):
+            raise OAuthError("bad_response")
+
+        status = str(body.get("status") or "").strip().lower()
+        code = str(body.get("code") or "").strip()
+        if code:
+            got_state = str(body.get("state") or "").strip()
+            if expected_state and got_state and got_state != expected_state:
+                raise OAuthError("state_mismatch")
+            return code
+        if status in ("denied", "cancelled", "canceled"):
+            raise OAuthError("denied")
+        if status == "expired":
+            raise OAuthError("timeout")
+        if body.get("error"):
+            err = str(body["error"]).strip().lower()
+            raise OAuthError("denied" if "denied" in err else "bad_response")
+        if time.monotonic() >= deadline:
+            raise OAuthError("timeout")
+        await asyncio.sleep(interval_s)
