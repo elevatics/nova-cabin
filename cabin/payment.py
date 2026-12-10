@@ -315,7 +315,8 @@ class Payment:
         self.bridge = bridge or VerifierBridge(
             home, simulated=bool(getattr(engine, "explicit_sim", getattr(engine, "sim", False))),
             sim_voice=cfg.get("PAY_SIM_VOICE", "accept"), sim_face=cfg.get("PAY_SIM_FACE", "accept"),
-            step_s=cfg.num("PAY_SIM_STEP_S", 0.9), stt=lambda: getattr(engine, "stt", None))
+            step_s=cfg.num("PAY_SIM_STEP_S", 0.9), stt=lambda: getattr(engine, "stt", None),
+            cfg=cfg)
         self.host = PaymentHost(self)
         self.co: Checkout | None = None
         self._drive: dict | None = None

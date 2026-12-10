@@ -12,12 +12,14 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .. import audio
+from ..peripherals.client import PeripheralClient, PeripheralConfig
 
 log = logging.getLogger("payment.bridge")
 
@@ -76,13 +78,88 @@ class _SessionTranscriber:
         return await s.finish()
 
 
+@dataclass
+class RemoteAuthResult:
+    """Result compatible with ``AuthResult`` returned by ``RemoteFaceVerifier``."""
+
+    tier: Any
+    method: str
+    success: bool
+    detail: str = ""
+    outcome: str = "impostor"
+    driver_id: str | None = None
+    confidence: float = 0.0
+    reason: str = ""
+
+
+class RemoteFaceClient:
+    """F455 RPC client forwarding status & auth checks to ``nova peripheral-daemon``."""
+
+    def __init__(self, client: PeripheralClient) -> None:
+        self.client = client
+
+    async def status(self) -> dict[str, Any]:
+        return await self.client.faceid_status()
+
+    async def authenticate(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        return await self.client.faceid_authenticate(timeout_s=timeout_s)
+
+
+class RemoteFaceVerifier:
+    """Face-ID verifier backed by ``RemoteFaceClient`` (biometric templates stay on Pi F455)."""
+
+    def __init__(self, face_client: RemoteFaceClient) -> None:
+        self.client = face_client
+        self.available = True
+        self._host: Any = None
+
+    def bind(self, host: Any) -> None:
+        self._host = host
+
+    async def verify(self, timeout_s: float = 5.0) -> RemoteAuthResult:
+        try:
+            res = await self.client.authenticate(timeout_s=timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("remote F455 authenticate failed: %s", exc)
+            return RemoteAuthResult(
+                tier="biometric",
+                method="face",
+                success=False,
+                detail="Remote Face ID unavailable",
+                outcome="unavailable",
+                reason=type(exc).__name__,
+            )
+        auth_ok = bool(res.get("authenticated"))
+        reason = str(res.get("reason") or ("matched" if auth_ok else "not_matched"))
+        outcome = "accept" if auth_ok else ("unavailable" if "unavailable" in reason else "impostor")
+        try:
+            from driveos.biometrics.models import AuthTier
+
+            tier: Any = AuthTier.BIOMETRIC
+        except Exception:  # noqa: BLE001
+            tier = "biometric"
+        return RemoteAuthResult(
+            tier=tier,
+            method="face",
+            success=auth_ok,
+            detail="" if auth_ok else reason,
+            outcome=outcome,
+            driver_id=res.get("driver_id"),
+            confidence=float(res.get("confidence") or 0.0),
+            reason=reason,
+        )
+
+
 class VerifierBridge:
     def __init__(self, home: Path, *, simulated: bool, sim_voice: str = "accept", sim_face: str = "accept",
-                 step_s: float = 0.9, stt: Callable[[], Any] | None = None):
+                 step_s: float = 0.9, stt: Callable[[], Any] | None = None,
+                 cfg=None, peripheral_client: PeripheralClient | None = None):
         self.home = home
         self._simulated_initial = simulated
         self.simulated = simulated
         self._get_stt = stt
+        self.cfg = cfg
+        self._peripheral = peripheral_client
         self.ring: MicRing | None = None
         self.sim_voice = sim_voice if sim_voice in OUTCOMES else "accept"
         self.sim_face = sim_face if sim_face in OUTCOMES else "accept"
@@ -139,7 +216,12 @@ class VerifierBridge:
                 self.ring.attach()
                 voice.attach_audio(self.ring, _SessionTranscriber(self._get_stt or (lambda: None)))
             face = None
-            if voice is not None:
+            if self._peripheral is not None or (
+                self.cfg is not None and PeripheralConfig.from_settings(self.cfg).use_remote_faceid()
+            ):
+                pc = self._peripheral or PeripheralClient.from_settings(self.cfg)
+                face = RemoteFaceVerifier(RemoteFaceClient(pc)) if pc is not None else None
+            elif voice is not None:
                 from driveos.biometrics.verifier import FaceFirstVerifier
                 face = FaceFirstVerifier.sharing(voice)
             else:
@@ -148,6 +230,13 @@ class VerifierBridge:
         except Exception as e:                                       # noqa: BLE001
             self._voice = self._face = None
             why = repr(e)
+            if self._peripheral is not None or (
+                self.cfg is not None and PeripheralConfig.from_settings(self.cfg).use_remote_faceid()
+            ):
+                pc = self._peripheral or PeripheralClient.from_settings(self.cfg)
+                if pc is not None:
+                    self._face = RemoteFaceVerifier(RemoteFaceClient(pc))
+                    why = ""
         if self._voice is None and self.ring is not None:
             self.ring.detach()
             self.ring = None
@@ -181,6 +270,8 @@ class VerifierBridge:
         self._build()
         if self.simulated:
             return None
+        if isinstance(self._face, RemoteFaceVerifier):
+            return self._face.client
         return getattr(getattr(self._face, "rung", None), "client", None)
 
     # use ---------------------------------------------------------------------

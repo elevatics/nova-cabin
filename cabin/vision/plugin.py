@@ -53,7 +53,7 @@ def _cfg_str(engine, key: str, default: str) -> str:
 def install(engine) -> None:
     if (engine.cfg.get("VISION", "on") or "on").strip().lower() == "off":
         return
-    camera = Camera()
+    camera = Camera(cfg=engine.cfg)
     camera.start()
     if not camera.ok:
         return

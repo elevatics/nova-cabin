@@ -221,6 +221,12 @@ class Engine:
             self.llm = ChatClient(self.http, conf, cfg=self.cfg) if conf else None
             self.stt = make_stt(self.cfg, self.http)
             self.tts = make_tts(self.cfg, self.http)
+            if self.cfg.get("LLM_PROVIDER", "").strip().lower() == "ollama":
+                from .ollama_lifecycle import OllamaLifecycleManager
+
+                self.ollama_lifecycle = OllamaLifecycleManager(self.cfg)
+                self.ollama_lifecycle.start_background()
+                self.closers.append(self.ollama_lifecycle.close)
         self.tools = Toolbox(self.cfg, self.maps, self.search, self.weather, self.charging, self.vehicle)
         from . import plugins
         plugins.load(self)

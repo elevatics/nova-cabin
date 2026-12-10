@@ -197,6 +197,7 @@ GlassPanel {
                     anchors.fill: parent
                     visible: root.driver.tab === "models"
                     models: root.sheetState.models || ({})
+                    connections: root.sheetState.connections || ({})
                 }
                 AppsSheet {
                     anchors.fill: parent

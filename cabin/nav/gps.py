@@ -22,7 +22,63 @@ from driveos.domain.models import GeoPoint
 from driveos.nav.geo import haversine
 from driveos.nav.gps import GearInference, GpsFix, bearing, open_source
 
+from ..peripherals.client import PeripheralClient, PeripheralConfig
+
 log = logging.getLogger("nav.gps")
+
+
+def _fix_from_remote_payload(payload: dict) -> GpsFix | None:
+    if not isinstance(payload, dict) or not payload.get("fix_ok"):
+        return None
+    lat, lon = payload.get("lat"), payload.get("lon")
+    if lat is None or lon is None:
+        return None
+    speed_kmh = payload.get("speed_kmh")
+    speed_mps = (float(speed_kmh) / 3.6) if speed_kmh is not None else None
+    hdg = payload.get("heading_deg")
+    return GpsFix(
+        lat=float(lat),
+        lon=float(lon),
+        speed_mps=speed_mps,
+        track=float(hdg) if hdg is not None else None,
+        accuracy_m=payload.get("accuracy_m"),
+        satellites=payload.get("satellites"),
+    )
+
+
+async def remote_gps_stream(client: PeripheralClient, *, poll_s: float = 1.0):
+    """Stream GPS fixes from ``PERIPHERAL_URL`` (``/ws/gps`` first, falling back to ``/api/gps``)."""
+    try:
+        import websockets
+
+        ws_uri = client.ws_url("/ws/gps")
+        hdr = client.auth_headers()
+        try:
+            conn_ctx = websockets.connect(ws_uri, additional_headers=hdr, open_timeout=4)
+        except TypeError:
+            conn_ctx = websockets.connect(ws_uri, extra_headers=hdr, open_timeout=4)
+        async with conn_ctx as ws:
+            async for raw in ws:
+                fix = _fix_from_remote_payload(json.loads(raw))
+                if fix is not None:
+                    yield fix
+            return
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.debug("remote GPS websocket unavailable (%s); falling back to /api/gps polling", exc)
+
+    while True:
+        try:
+            payload = await client.get_gps()
+            fix = _fix_from_remote_payload(payload)
+            if fix is not None:
+                yield fix
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote GPS /api/gps poll failed: %s", exc)
+        await asyncio.sleep(poll_s)
 
 BADGES = {"fix": "Live GPS", "no_fix": "Searching for GPS", "sim": "Simulated position",
           "last": "Last known position", "off": "GPS off - simulated position"}
@@ -169,7 +225,8 @@ def _save_enabled(path, enabled: bool) -> None:
 
 class GpsFeed:
     def __init__(self, cfg, vehicle, emit: Callable[[str, object], None], *, spec: str | None = None,
-                 opener=open_source, clock: Callable[[], float] = time.monotonic, sleep=asyncio.sleep) -> None:
+                 opener=open_source, clock: Callable[[], float] = time.monotonic, sleep=asyncio.sleep,
+                 peripheral_client: PeripheralClient | None = None) -> None:
         self.vehicle = vehicle
         self.emit = emit
         self.spec = (spec if spec is not None else cfg.get("GPS_SOURCE", "auto")).strip() or "auto"
@@ -177,8 +234,13 @@ class GpsFeed:
         self.max_accuracy_m = cfg.num("GPS_MAX_ACCURACY_M", LocationConfig().max_accuracy_m)
         device = cfg.get("GPS_SERIAL_DEVICE", "/dev/ttyUSB0")
         baud = int(cfg.num("GPS_BAUD", 9600))
-        self._candidates = (["gpsd", f"serial:{device}@{baud}"] if self.spec.lower() == "auto"
-                            else [self.spec])
+        pcfg = PeripheralConfig.from_settings(cfg)
+        self._peripheral = peripheral_client or (PeripheralClient.from_settings(cfg) if pcfg.use_remote_gps() else None)
+        if self.spec.lower() != "sim" and self._peripheral is not None:
+            self._candidates = ["peripheral"]
+        else:
+            self._candidates = (["gpsd", f"serial:{device}@{baud}"] if self.spec.lower() == "auto"
+                                else [self.spec])
         self._open, self._clock, self._sleep = opener, clock, sleep
         self._home = (vehicle.lat, vehicle.lon)
         self._home_place = getattr(vehicle, "place", "")
@@ -280,6 +342,12 @@ class GpsFeed:
             await self._sleep(RETRY_PAUSE_S)
 
     async def _consume(self, spec: str) -> None:
+        if spec == "peripheral" and self._peripheral is not None:
+            self._cand_label = "Pi Peripheral GPS"
+            async for r in remote_gps_stream(self._peripheral):
+                self._note("use:peripheral", "GPS source in use: %s", self._cand_label)
+                self._on_fix(r)
+            return
         label, stream = await self._open(spec)
         if self._auto and spec == "gpsd":
             self._note("wait:gpsd", "GPS: gpsd is running, waiting for a fix from it")

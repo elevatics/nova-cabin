@@ -170,7 +170,7 @@ class MapboxMCPClient:
             except Exception as exc:  # noqa: BLE001
                 log.debug("Mapbox searchbox forward failed (%s)", type(exc).__name__)
         if self.maps is not None and lat is not None and lon is not None:
-            places = await self.maps.places(query, (float(lat), float(lon)), limit=limit)
+            places = await self.maps.search(query, (float(lat), float(lon)), limit=limit)
             return [
                 {
                     "name": p.name,

@@ -10,6 +10,7 @@ from driveos.server.enroll import EnrollError
 
 from ..config import ROOT
 from ..wallet import Wallet, data_dir
+from .connections import ConnectionsTab
 from .consent import ConsentStore
 from .face_enroll import FaceEnroll
 from .google_tab import GoogleRow
@@ -41,6 +42,7 @@ class DriverSheet:
         self.face = face or FaceEnroll(engine, home=self.home, consent=self.consent, on_change=self._changed,
                                        voice_active=lambda: self.voice.state().get("busy", False))
         self.memory = memory or MemoryTab(engine)
+        self.connections = ConnectionsTab(engine, on_change=self._changed)
         self._face_lookup = face_lookup or self._face_lookup_default
         self._face_user = face_user or self._face_user_default
         self.profiles = profiles if profiles is not None else _profiles(engine)
@@ -68,6 +70,7 @@ class DriverSheet:
             "driver_memory_forget": self._forget, "driver_memory_forget_all": self._forget_all,
             "driver_model_select": self._model_select,
             **self.google.handlers(),
+            **self.connections.handlers(),
         })
 
     # state -------------------------------------------------------------------
@@ -80,6 +83,7 @@ class DriverSheet:
             "profile": self._profile_state(face), "voice": self.voice.state(), "face": face,
             "cards": self.wallet.public() if self.wallet is not None else [],
             "memory": self.memory.snapshot(), "models": self._models_state(),
+            "connections": self.connections.state(),
             "consent": self.consent.all(), "pending": pending,
             "notice": self.notice}}
 
@@ -139,7 +143,10 @@ class DriverSheet:
             reset()
 
     async def _refresh(self) -> None:
-        for part in (self.voice, self.face, self.memory):
+        parts = [self.voice, self.face, self.memory]
+        if self.tab == "models":
+            parts.append(self.connections)
+        for part in parts:
             try:
                 await part.refresh()
             except Exception:

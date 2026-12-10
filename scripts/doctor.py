@@ -9,12 +9,14 @@ crash the report. Keys are reported as set or not set, never printed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import importlib
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -23,7 +25,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -55,6 +57,7 @@ class Ctx:
     glob: Callable[[str], list[str]] = field(default=glob.glob)
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
     head: Callable[[str, float], tuple[bool, str]] = field(default=None)  # type: ignore[assignment]
+    get_json: Callable[[str, float, dict[str, str] | None], tuple[bool, Any]] = field(default=None)  # type: ignore[assignment]
     devices: Callable[[str], tuple[list[tuple[int, str]], str | None]] = field(default=None)  # type: ignore[assignment]
     settings: object = None
     home: Path = field(default_factory=Path.home)
@@ -63,10 +66,19 @@ class Ctx:
         self.run = self.run or _run
         self.read = self.read or _read
         self.head = self.head or _head
+        self.get_json = self.get_json or self._default_get_json
         self.devices = self.devices or _devices
+        self._remote_cache: dict[str, Any] = {}
         if self.settings is None:
             from cabin.config import Settings
             self.settings = Settings.load()
+
+    def _default_get_json(self, url: str, timeout: float, headers: dict[str, str] | None = None) -> tuple[bool, Any]:
+        ca_path = self.cfg("PERIPHERAL_TLS_CA").strip()
+        ssl_ctx = None
+        if url.startswith("https://") and ca_path and Path(ca_path).is_file():
+            ssl_ctx = ssl.create_default_context(cafile=ca_path)
+        return _get_json(url, timeout, headers=headers, ssl_context=ssl_ctx)
 
     def cfg(self, key: str, default: str = "") -> str:
         return self.settings.get(key, default)  # type: ignore[attr-defined]
@@ -99,6 +111,42 @@ def _head(url: str, timeout: float) -> tuple[bool, str]:
         return True, f"HTTP {e.code}"                     # the host answered
     except Exception as e:                               # noqa: BLE001
         return False, type(e).__name__
+
+
+def _get_json(
+    url: str,
+    timeout: float,
+    *,
+    headers: dict[str, str] | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+) -> tuple[bool, Any]:
+    try:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as r:
+            return True, json.loads(r.read().decode("utf-8"))
+    except Exception as e:                               # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _remote_peripheral_status(ctx: Ctx) -> tuple[bool, Any]:
+    if "status" in ctx._remote_cache:
+        return ctx._remote_cache["status"]
+    url = ctx.cfg("PERIPHERAL_URL").strip().rstrip("/")
+    if not url:
+        res = (False, "PERIPHERAL_URL not set")
+        ctx._remote_cache["status"] = res
+        return res
+    headers: dict[str, str] = {}
+    secret = ctx.cfg("SESSION_TOKEN_SECRET")
+    if secret:
+        with contextlib.suppress(Exception):
+            from cabin.server import auth
+
+            if not auth.secret_problem(secret):
+                headers["Authorization"] = f"Bearer {auth.mint_token(secret, subject='doctor')}"
+    res = ctx.get_json(f"{url}/api/peripherals/status", 3.5, headers or None)
+    ctx._remote_cache["status"] = res
+    return res
 
 
 # ── probes ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -155,6 +203,15 @@ def _mic_name(ctx: Ctx) -> str | None:
 
 
 def probe_mic(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("PERIPHERAL_MODE", "local").lower() == "remote" and ctx.cfg("PERIPHERAL_AUDIO", "").lower() == "remote":
+        ok, data = _remote_peripheral_status(ctx)
+        if ok and isinstance(data, dict):
+            aud = data.get("audio") or {}
+            avail = bool(aud.get("available"))
+            return [Check("mic", "ok" if avail else "degraded",
+                          "remote audio via peripheral bridge" if avail else "remote audio unavailable",
+                          "" if avail else "check XVF3800/mic on Pi", True)]
+        return [Check("mic", "missing", f"remote audio unreachable ({data})", "check PERIPHERAL_URL", True)]
     devs, default = ctx.devices("input")
     if not devs:
         return [Check("mic", "missing", "no input device", "plug in the XVF3800 or enable the WM8960 overlay; "
@@ -217,6 +274,16 @@ def read_f455_modules(ctx: Ctx) -> dict[str, str]:
 
 
 def probe_f455(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("PERIPHERAL_MODE", "local").lower() == "remote":
+        ok, data = _remote_peripheral_status(ctx)
+        if not ok or not isinstance(data, dict):
+            return [Check("F455 face camera", "degraded", f"peripheral bridge unreachable ({data})",
+                          "check PERIPHERAL_URL / nova peripheral-daemon")]
+        fid = data.get("faceid") or {}
+        if fid.get("available"):
+            return [Check("F455 face camera", "ok", f"remote RPC ({fid.get('detail') or 'F455 ready'})")]
+        return [Check("F455 face camera", "degraded", f"remote F455 unavailable ({fid.get('detail') or 'absent'})",
+                      "connect F455 on the Pi peripheral host")]
     cams = ctx.glob("/dev/v4l/by-id/usb-Intel_Intel_F45*-video-index0")
     if not cams:
         return [Check("F455 face camera", "degraded", "not connected; face step falls back to voice and PIN",
@@ -238,6 +305,15 @@ def probe_f455(ctx: Ctx) -> list[Check]:
 
 
 def probe_gps(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("PERIPHERAL_MODE", "local").lower() == "remote":
+        ok, data = _remote_peripheral_status(ctx)
+        if not ok or not isinstance(data, dict):
+            return [Check("GPS", "degraded", f"peripheral bridge unreachable ({data})",
+                          "check PERIPHERAL_URL / nova peripheral-daemon")]
+        gps = data.get("gps") or {}
+        if gps.get("available"):
+            return [Check("GPS", "ok", f"remote via peripheral bridge ({gps.get('source', 'gpsd')})")]
+        return [Check("GPS", "degraded", "remote GPS waiting on Pi receiver", "check Pi gpsd / sky view")]
     source = ctx.cfg("GPS_SOURCE", "auto")
     if source.lower() == "sim":
         return [Check("GPS", "degraded", "GPS_SOURCE=sim (simulated position)", "set GPS_SOURCE=auto in .env")]
@@ -258,6 +334,15 @@ def probe_gps(ctx: Ctx) -> list[Check]:
 
 
 def probe_webcam(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("PERIPHERAL_MODE", "local").lower() == "remote":
+        ok, data = _remote_peripheral_status(ctx)
+        if not ok or not isinstance(data, dict):
+            return [Check("webcam", "degraded", f"peripheral bridge unreachable ({data})",
+                          "check PERIPHERAL_URL / nova peripheral-daemon")]
+        cam = data.get("camera") or {}
+        if cam.get("available"):
+            return [Check("webcam", "ok", "remote camera via peripheral bridge")]
+        return [Check("webcam", "degraded", "remote camera unavailable on Pi", "check Logitech webcam on Pi")]
     names = []
     for p in sorted(ctx.glob("/sys/class/video4linux/video*/name")):
         n = (ctx.read(p) or "").strip()
@@ -295,16 +380,20 @@ def probe_models(ctx: Ctx) -> list[Check]:
         silero = smart = None
     rows.append(_model_row("Silero VAD", silero, fix))
     rows.append(_model_row("Smart Turn", smart, fix))
-    try:
-        from driveos.config import VoiceConfig
-        from driveos.voice.parakeet_stt import resolve_paths
-        lib, model = resolve_paths(VoiceConfig())
-    except Exception:                                    # noqa: BLE001
-        lib = model = None
-    if lib and model and Path(lib).is_file() and Path(model).is_file():
-        rows.append(Check("model Parakeet", "ok", Path(model).name, "", True))
+    stt_prov = ctx.cfg("STT_PROVIDER", "auto").strip().lower()
+    if stt_prov in ("cuda_cohere", "cuda_nemotron"):
+        rows.append(Check("model Parakeet", "ok", f"not required (STT_PROVIDER={stt_prov})", "", False))
     else:
-        rows.append(Check("model Parakeet", "missing", "library or model not found", fix, True))
+        try:
+            from driveos.config import VoiceConfig
+            from driveos.voice.parakeet_stt import resolve_paths
+            lib, model = resolve_paths(VoiceConfig())
+        except Exception:                                    # noqa: BLE001
+            lib = model = None
+        if lib and model and Path(lib).is_file() and Path(model).is_file():
+            rows.append(Check("model Parakeet", "ok", Path(model).name, "", True))
+        else:
+            rows.append(Check("model Parakeet", "missing", "library or model not found", fix, True))
     try:
         from cabin.providers.tts_phonon import model_cached
         cached = model_cached()
@@ -328,12 +417,68 @@ def probe_map(ctx: Ctx) -> list[Check]:
 
 def probe_keys(ctx: Ctx) -> list[Check]:
     rows = []
+    is_ollama = ctx.cfg("LLM_PROVIDER", "openrouter").strip().lower() == "ollama"
     for name, required in KEYS:
         have = bool(ctx.cfg(name))
+        if name == "OPENROUTER_API_KEY" and is_ollama and not have:
+            rows.append(Check(f"key {name}", "ok", "not required (LLM_PROVIDER=ollama)", "", False))
+            continue
         rows.append(Check(f"key {name}", "ok" if have else ("missing" if required else "degraded"),
                           "set" if have else "not set",
                           "" if have else f"add {name}= to .env", required))
     return rows
+
+
+def probe_ollama(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("LLM_PROVIDER", "").strip().lower() != "ollama":
+        return []
+    base = (ctx.cfg("OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    ok_tags, tags_data = ctx.get_json(f"{base}/api/tags", 3.5, None)
+    if not ok_tags:
+        return [Check("Ollama", "missing", f"unreachable at {base} ({tags_data})", "sudo systemctl start ollama", True)]
+    ok_ps, ps_data = ctx.get_json(f"{base}/api/ps", 3.5, None)
+    n_tags = len((tags_data or {}).get("models") or []) if isinstance(tags_data, dict) else 0
+    loaded = [
+        str(m.get("name") or "")
+        for m in ((ps_data or {}).get("models") or [])
+        if isinstance(m, dict) and m.get("name")
+    ] if (ok_ps and isinstance(ps_data, dict)) else []
+    detail = f"{base} ({n_tags} installed, {len(loaded)} loaded" + (f": {', '.join(loaded[:4])})" if loaded else ")")
+    return [Check("Ollama", "ok", detail, "", True)]
+
+
+def probe_cuda_stt(ctx: Ctx) -> list[Check]:
+    stt_prov = ctx.cfg("STT_PROVIDER", "auto").strip().lower()
+    if stt_prov not in ("cuda_cohere", "cuda_nemotron"):
+        return []
+    url = ctx.cfg("CUDA_STT_URL").strip().rstrip("/")
+    if url:
+        ok, data = ctx.get_json(f"{url}/healthz", 3.5, None)
+        if ok and isinstance(data, dict) and data.get("ok"):
+            return [Check("CUDA STT", "ok", f"{stt_prov} via {url}", "", True)]
+        return [Check("CUDA STT", "missing", f"unreachable at {url} ({data})",
+                      "run scripts/stt_cuda_server.py in .venv-asr", True)]
+    if importlib.util.find_spec("torch") is not None:
+        return [Check("CUDA STT", "ok", f"{stt_prov} (in-process CUDA)", "", True)]
+    venv_asr = ROOT / ".venv-asr" / "bin" / "python"
+    if venv_asr.is_file():
+        return [Check("CUDA STT", "degraded", f"{stt_prov}: set CUDA_STT_URL or run in .venv-asr",
+                      "start scripts/stt_cuda_server.py and set CUDA_STT_URL=http://127.0.0.1:8766", False)]
+    return [Check("CUDA STT", "missing", f"{stt_prov}: torch/.venv-asr not found",
+                  "provision .venv-asr or set CUDA_STT_URL", True)]
+
+
+def probe_peripheral_bridge(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("PERIPHERAL_MODE", "local").strip().lower() != "remote":
+        return []
+    url = ctx.cfg("PERIPHERAL_URL").strip().rstrip("/")
+    ok, data = _remote_peripheral_status(ctx)
+    if ok and isinstance(data, dict):
+        return [Check("peripheral bridge", "ok", f"{url} connected", "", False)]
+    return [Check("peripheral bridge", "degraded", f"{url or '(unset)'}: {data}",
+                  "run `nova peripheral-daemon` on the Pi and verify TLS cert / SESSION_TOKEN_SECRET", False)]
 
 
 def probe_vault(ctx: Ctx) -> list[Check]:
@@ -369,6 +514,8 @@ def probe_network(ctx: Ctx) -> list[Check]:
     ok, detail = ctx.head("https://openrouter.ai", 3.0)
     if ok:
         return [Check("network", "ok", f"openrouter.ai {detail}")]
+    if ctx.cfg("LLM_PROVIDER", "").strip().lower() == "ollama":
+        return [Check("network", "ok", f"offline ok (LLM_PROVIDER=ollama; openrouter.ai {detail})")]
     return [Check("network", "degraded", f"openrouter.ai unreachable ({detail})",
                   "check the Wi-Fi or ethernet link; cloud brain, maps and search need it")]
 
@@ -411,6 +558,7 @@ def probe_temp(ctx: Ctx) -> list[Check]:
 PROBES: list[tuple[str, Callable[[Ctx], list[Check]]]] = [
     ("mic", probe_mic), ("echo path", probe_echo), ("speaker", probe_speaker), ("F455", probe_f455),
     ("GPS", probe_gps), ("webcam", probe_webcam), ("Hailo", probe_hailo), ("models", probe_models),
+    ("Ollama", probe_ollama), ("CUDA STT", probe_cuda_stt), ("peripheral bridge", probe_peripheral_bridge),
     ("map service", probe_map), ("keys", probe_keys), ("vault", probe_vault), ("memory", probe_memory),
     ("network", probe_network), ("disk", probe_disk),
     ("/tmp", probe_tmp), ("temperature", probe_temp),
