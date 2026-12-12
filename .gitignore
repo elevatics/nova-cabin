@@ -21,3 +21,4 @@ mapservice/build/
 .vscode/
 .idea/
 eval_results/
+.docs/

@@ -12,9 +12,16 @@ from __future__ import annotations
 
 from typing import Any
 
+_JOB_TO_A2A_STATE = {
+    "running": "working",
+    "done": "completed",
+    "failed": "failed",
+    "cancelled": "canceled",
+}
+
 
 class TaskOperations:
-    """Single authority over background AgentJobs lifecycle and pending permissions."""
+    """Single authority over background AgentJobs + A2AMesh task ledger and pending permissions."""
 
     def __init__(self, engine, jobs) -> None:
         self.engine = engine
@@ -32,22 +39,67 @@ class TaskOperations:
             candidates = [j for j in candidates if not j.finished]
         return candidates[0] if candidates else None
 
+    def list_tasks(self) -> list[dict[str, Any]]:
+        """Unified A2A-aligned task ledger combining ``AgentJobs`` and ``A2AMesh`` tasks."""
+        entries: list[dict[str, Any]] = []
+        for job in self.jobs.jobs.values():
+            a2a_state = "input-required" if getattr(job, "question", "") and not job.finished else _JOB_TO_A2A_STATE.get(job.status, "working")
+            entries.append({
+                "source": "agent_jobs",
+                "task_id": job.id,
+                "agent": job.agent,
+                "title": job.title,
+                "status": job.status,
+                "a2a_state": a2a_state,
+                "progress": job.progress,
+                "question": job.question,
+                "finished": bool(job.finished),
+            })
+        a2a = getattr(getattr(self.engine, "orchestrator", None), "a2a", None)
+        a2a_tasks = getattr(a2a, "_tasks", None) if a2a is not None else None
+        if isinstance(a2a_tasks, dict):
+            for tid, ctx in a2a_tasks.items():
+                st_val = getattr(getattr(ctx, "state", None), "value", str(getattr(ctx, "state", "submitted")))
+                entries.append({
+                    "source": "a2a_mesh",
+                    "task_id": tid,
+                    "context_id": getattr(ctx, "context_id", ""),
+                    "agent": getattr(ctx, "agent_id", ""),
+                    "title": str(getattr(ctx, "prompt", ""))[:60],
+                    "status": st_val,
+                    "a2a_state": st_val,
+                    "progress": getattr(ctx, "summary", ""),
+                    "question": "",
+                    "finished": st_val in ("completed", "failed", "canceled"),
+                })
+        return entries
+
     def status(self, job_id: str = "") -> dict[str, Any]:
         job = self._resolve_job(job_id, running_only=False)
         if job is None:
-            return {"found": False, "status": "none", "running_count": 0}
+            tasks = self.list_tasks()
+            active = [t for t in tasks if not t["finished"]]
+            return {
+                "found": False,
+                "status": "none",
+                "running_count": len(active),
+                "active_tasks": active,
+            }
         running_count = sum(1 for j in self.jobs.jobs.values() if not j.finished)
+        a2a_state = "input-required" if getattr(job, "question", "") and not job.finished else _JOB_TO_A2A_STATE.get(job.status, "working")
         return {
             "found": True,
             "job_id": job.id,
             "agent": job.agent,
             "title": job.title,
             "status": job.status,
+            "ledger_state": a2a_state,
             "progress": job.progress,
             "question": job.question,
             "summary": job.summary[:320] if job.summary else "",
             "error": job.error,
             "running_count": running_count,
+            "active_tasks": [t for t in self.list_tasks() if not t["finished"]],
         }
 
     def update(self, instruction: str, job_id: str = "") -> dict[str, Any]:

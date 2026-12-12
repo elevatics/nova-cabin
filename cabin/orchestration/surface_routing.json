@@ -3,14 +3,18 @@
   "domains": {
     "core": {
       "surface": "foreground_direct",
-      "tools": ["get_current_location", "get_datetime", "web_search", "get_weather"]
+      "tools": [
+        "get_current_location", "get_datetime", "web_search", "get_weather",
+        "memory_remember", "memory_recall", "memory_forget",
+        "knowledge_search", "cabin_snapshot_remember"
+      ]
     },
     "vehicle": {
       "surface": "foreground_direct",
       "tools": [
         "set_climate", "vehicle_status", "agent_vehicle",
         "vss_get_signals", "vss_diagnostics", "vss_set_hvac",
-        "vss_set_aperture", "vss_set_lights", "vss_set_media"
+        "vss_set_aperture", "vss_set_lights", "vss_set_media", "knowledge_search"
       ]
     },
     "navigation": {

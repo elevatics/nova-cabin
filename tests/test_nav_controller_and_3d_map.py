@@ -96,6 +96,9 @@ def test_nav_controller_plane_tools_and_planner_wiring():
                 return [Place("Indiranagar", 12.98, 77.60, "Indiranagar")]
             return [Place("Fast Charger", 12.972, 77.595, "MG Road"), Place("Cafe", 12.975, 77.596, "Brigade Rd")]
 
+        async def search(self, query, near=None, limit=5):
+            return await self.places(query, near or (12.9716, 77.5946), limit=limit)
+
         async def geocode(self, q, near):
             return Place(q, 12.98, 77.60, "Indiranagar")
 

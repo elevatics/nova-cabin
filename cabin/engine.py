@@ -224,7 +224,10 @@ class Engine:
             if self.cfg.get("LLM_PROVIDER", "").strip().lower() == "ollama":
                 from .ollama_lifecycle import OllamaLifecycleManager
 
-                self.ollama_lifecycle = OllamaLifecycleManager(self.cfg)
+                self.ollama_lifecycle = OllamaLifecycleManager(
+                    self.cfg,
+                    on_status=lambda st: self.emit("ollama_status", st),
+                )
                 self.ollama_lifecycle.start_background()
                 self.closers.append(self.ollama_lifecycle.close)
         self.tools = Toolbox(self.cfg, self.maps, self.search, self.weather, self.charging, self.vehicle)
@@ -312,9 +315,14 @@ class Engine:
         if self.supervisor is not None:
             await self.supervisor.stop()
         await self._cancel_turn()
+        default_timeout = float(self.cfg.num("SHUTDOWN_CLOSER_TIMEOUT_S", 15.0))
         for closer in reversed(self.closers):
             try:
-                await asyncio.wait_for(closer(), 3)
+                owner = getattr(closer, "__self__", None)
+                timeout_s = float(
+                    getattr(closer, "shutdown_timeout_s", getattr(owner, "shutdown_timeout_s", default_timeout))
+                )
+                await asyncio.wait_for(closer(), timeout_s)
             except Exception:                                        # noqa: BLE001
                 log.exception("closer failed")
         self.mic.close()

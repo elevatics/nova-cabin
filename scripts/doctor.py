@@ -407,7 +407,13 @@ def probe_models(ctx: Ctx) -> list[Check]:
 def probe_map(ctx: Ctx) -> list[Check]:
     native = ROOT / "mapservice" / "build" / "libnova_map.so"
     if native.is_file():
-        return [Check("map service", "ok", "native 3D map engine (libnova_map.so) built")]
+        try:
+            import ctypes
+            ctypes.CDLL(str(native))
+            return [Check("map service", "ok", f"native 3D map engine loaded ({native.name})")]
+        except OSError as exc:
+            return [Check("map service", "degraded", f"{native.name} present but failed to load ({exc})",
+                          "check libmaplibre-native-c.so RPATH and EGL libraries")]
     d = ROOT / "packaging" / "map-service"
     if d.is_dir() and any(d.iterdir()):
         return [Check("map service", "ok", "prebuilt 3D map service installed")]

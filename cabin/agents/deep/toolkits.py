@@ -99,6 +99,8 @@ def vss_tools(engine) -> list[StructuredTool]:
         """Read current and forecast weather near the car or a named location."""
         return await _run_engine_tool(engine, "get_weather", {"location": location, "days": days})
 
+    from ...memory.knowledge import make_deep_knowledge_tools
+
     return [
         StructuredTool.from_function(coroutine=vss_get_signals, name="vss_get_signals"),
         StructuredTool.from_function(coroutine=vss_diagnostics, name="vss_diagnostics"),
@@ -107,6 +109,7 @@ def vss_tools(engine) -> list[StructuredTool]:
         StructuredTool.from_function(coroutine=vss_set_lights, name="vss_set_lights"),
         StructuredTool.from_function(coroutine=vss_set_media, name="vss_set_media"),
         StructuredTool.from_function(coroutine=get_weather, name="get_weather"),
+        *make_deep_knowledge_tools(engine),
     ]
 
 
@@ -536,3 +539,44 @@ def credit_tools(engine) -> list[StructuredTool]:
         return _json(res)
 
     return [StructuredTool.from_function(coroutine=openrouter_credits_get, name="openrouter_credits_get")]
+
+
+# ── 7. Local VLM & System-One Decision Helpers ────────────────────────────────
+def coordination_tools(engine) -> list[StructuredTool]:
+    """Read-only helpers for coordinator/subagents to consult ``gemma4:e4b`` VLM and ``d3:4b`` Decision."""
+
+    async def vlm_cabin_ask(question_id: str = "seat_items", question: str = "") -> str:
+        """Ask the cabin vision model (gemma4:e4b) about rear occupancy, items on seats, or a parked scene."""
+        args: dict[str, Any] = {"question_id": question_id}
+        if question:
+            args["question"] = question
+        return await _run_engine_tool(engine, "cabin_scene_ask", args)
+
+    async def decision_assess(question: str, context: str = "") -> str:
+        """Consult local System-One decision model (d3:4b) for a structured yes/no risk or policy check."""
+        ts = getattr(engine, "typesafe", None)
+        if ts is not None and hasattr(ts, "ask"):
+            try:
+                ans = await ts.ask(
+                    state=context[:1200],
+                    questions={"decision": {"type": "noul", "instructions": question}},
+                )
+                return _json({"decision": ans})
+            except Exception as exc:  # noqa: BLE001
+                return _json({"error": f"{type(exc).__name__}: {exc}"})
+        from ..lc.models import chat_model
+
+        cfg = getattr(engine, "cfg", None)
+        m = chat_model(cfg, "decision") if cfg is not None else None
+        if m is None:
+            return _json({"error": "decision model unavailable"})
+        try:
+            resp = await m.ainvoke(f"Context: {context[:1000]}\nQuestion: {question}\nReply concisely.")
+            return _json({"decision": str(getattr(resp, "content", resp) or "")[:240]})
+        except Exception as exc:  # noqa: BLE001
+            return _json({"error": f"{type(exc).__name__}: {exc}"})
+
+    return [
+        StructuredTool.from_function(coroutine=vlm_cabin_ask, name="vlm_cabin_ask"),
+        StructuredTool.from_function(coroutine=decision_assess, name="decision_assess"),
+    ]

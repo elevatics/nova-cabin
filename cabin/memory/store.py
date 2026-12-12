@@ -145,6 +145,12 @@ class SessionStore:
             )
             db.execute("CREATE INDEX IF NOT EXISTS mem_edges_driver_src ON mem_edges(driver_id, src)")
             db.execute("CREATE INDEX IF NOT EXISTS mem_edges_driver_dst ON mem_edges(driver_id, dst)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS mem_meta ("
+                "driver_id TEXT PRIMARY KEY, "
+                "epoch INTEGER NOT NULL DEFAULT 0, "
+                "updated_at REAL NOT NULL)"
+            )
 
     @contextlib.contextmanager
     def _tx(self):
@@ -226,7 +232,112 @@ class SessionStore:
             db.execute("DELETE FROM mem_cells WHERE driver_id=?", (driver_id,))
             db.execute("DELETE FROM mem_scenes WHERE driver_id=?", (driver_id,))
             db.execute("DELETE FROM mem_edges WHERE driver_id=?", (driver_id,))
+            self._bump_epoch_tx(db, driver_id)
             return db.execute("SELECT COALESCE(MAX(id),0) FROM turns").fetchone()[0]
+
+    @staticmethod
+    def _bump_epoch_tx(db, driver_id: str) -> int:
+        now = time.time()
+        row = db.execute("SELECT epoch FROM mem_meta WHERE driver_id=?", (driver_id,)).fetchone()
+        new_epoch = (int(row[0]) + 1) if row else 1
+        db.execute(
+            "INSERT OR REPLACE INTO mem_meta (driver_id, epoch, updated_at) VALUES (?,?,?)",
+            (driver_id, new_epoch, now),
+        )
+        return new_epoch
+
+    def get_epoch(self, driver_id: str) -> int:
+        with self._tx() as db:
+            row = db.execute("SELECT epoch FROM mem_meta WHERE driver_id=?", (driver_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def bump_epoch(self, driver_id: str) -> int:
+        with self._tx() as db:
+            return self._bump_epoch_tx(db, driver_id)
+
+    def list_active_cells(
+        self,
+        driver_id: str,
+        *,
+        kinds: Sequence[str] | None = None,
+        include_expired: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        ttl_sql = "" if include_expired else " AND (valid_until IS NULL OR valid_until > ?)"
+        params: list[Any] = [driver_id]
+        if not include_expired:
+            params.append(ts)
+        kind_sql = ""
+        if kinds:
+            clean_kinds = [str(k).strip() for k in kinds if str(k).strip()]
+            if clean_kinds:
+                placeholders = ",".join("?" for _ in clean_kinds)
+                kind_sql = f" AND kind IN ({placeholders})"
+                params.extend(clean_kinds)
+        with self._tx() as db:
+            rows = db.execute(
+                "SELECT id, kind, subject, content, valid_until, created_at, updated_at "
+                f"FROM mem_cells WHERE driver_id=? AND superseded_by IS NULL{ttl_sql}{kind_sql} "
+                "ORDER BY id ASC",
+                params,
+            ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "kind": r[1],
+                "subject": r[2],
+                "content": r[3],
+                "valid_until": r[4],
+                "created_at": r[5],
+                "updated_at": r[6],
+            }
+            for r in rows
+        ]
+
+    def forget_cells(
+        self,
+        driver_id: str,
+        query: str = "",
+        *,
+        forget_all: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Supersede matching active ``mem_cells`` (``superseded_by=-1``) and remove them from FTS5."""
+        ts = time.time() if now is None else float(now)
+        needle = (query or "").strip().lower()
+        tokens = [t.lower() for t in _WORD_RE.findall(needle) if len(t) >= 2]
+        if not forget_all and not needle:
+            return []
+        with self._tx() as db:
+            rows = db.execute(
+                "SELECT id, kind, subject, content FROM mem_cells WHERE driver_id=? AND superseded_by IS NULL",
+                (driver_id,),
+            ).fetchall()
+            matched: list[dict[str, Any]] = []
+            for cid, kind, subject, content in rows:
+                hay = f"{subject} {content}".lower()
+                if forget_all or needle in hay or (tokens and all(tok in hay for tok in tokens)):
+                    matched.append({"id": int(cid), "kind": kind, "subject": subject, "content": content})
+            for item in matched:
+                db.execute(
+                    "UPDATE mem_cells SET superseded_by=-1, updated_at=? WHERE id=?",
+                    (ts, item["id"]),
+                )
+                db.execute(
+                    "INSERT INTO mem_cells_fts(mem_cells_fts, rowid, content, subject, kind) "
+                    "VALUES ('delete', ?, ?, ?, ?)",
+                    (item["id"], item["content"], item["subject"], item["kind"]),
+                )
+            return matched
+
+    def prune_scenes_older_than(self, driver_id: str, theme_prefix: str, cutoff_ts: float) -> int:
+        with self._tx() as db:
+            cur = db.execute(
+                "DELETE FROM mem_scenes WHERE driver_id=? AND theme LIKE ? AND updated_at < ?",
+                (driver_id, f"{theme_prefix}%", float(cutoff_ts)),
+            )
+            return int(cur.rowcount or 0)
 
     # ── 3-layer EverMemOS-inspired memory (cells / scenes / edges) ──
     def add_cell(

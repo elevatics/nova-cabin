@@ -19,12 +19,13 @@ from langgraph.types import Command
 
 from ...guard.classes import Guard
 from ...guard.policy import ResponseObligations, TurnOutcomes
+from ...memory.tools import make_deep_memory_tools
 from ..lc.models import chat_model
 from ..lc.search import CostLedger
 from .backend import DEFAULT_PERMISSIONS, build_backend, build_store, sync_driver_memory
 from .middleware import build_middleware
 from .subagents import build_subagents
-from .toolkits import credit_tools, search_tools
+from .toolkits import coordination_tools, credit_tools, search_tools
 
 log = logging.getLogger("agents.deep.harness")
 
@@ -204,7 +205,16 @@ class NovaDeepHarness:
         extra_tools: list | None = None,
     ):
         self.active_pid = pid or "driver"
-        sync_driver_memory(self.store, self.active_pid, profile_text)
+        mem = getattr(self.engine, "memory", None)
+        user_md = ""
+        memory_md = ""
+        md_sync = getattr(mem, "md_sync", None)
+        if md_sync is not None and hasattr(md_sync, "markdown_texts"):
+            try:
+                user_md, memory_md = md_sync.markdown_texts()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("markdown_texts skipped: %s", exc)
+        sync_driver_memory(self.store, self.active_pid, profile_text, user_md=user_md, memory_md=memory_md)
 
         g = guard or getattr(self.engine, "guard", None) or Guard()
         g.begin_turn()
@@ -237,8 +247,19 @@ class NovaDeepHarness:
         tools = (
             list(extra_tools)
             if extra_tools is not None
-            else [*search_tools(self.engine, ledger=ledger), *credit_tools(self.engine)]
+            else [
+                *search_tools(self.engine, ledger=ledger),
+                *credit_tools(self.engine),
+                *coordination_tools(self.engine),
+                *make_deep_memory_tools(self.engine),
+            ]
         )
+
+        mem_files = ["/memories/AGENTS.md"]
+        if user_md.strip():
+            mem_files.append("/memories/USER.md")
+        if memory_md.strip():
+            mem_files.append("/memories/MEMORY.md")
 
         agent = create_deep_agent(
             model=coord_model,
@@ -247,7 +268,7 @@ class NovaDeepHarness:
             middleware=mw,
             subagents=subagents,
             skills=["/skills/"],
-            memory=["/memories/AGENTS.md"],
+            memory=mem_files,
             permissions=DEFAULT_PERMISSIONS,
             backend=backend,
             interrupt_on=DEFAULT_INTERRUPT_ON,

@@ -167,7 +167,10 @@ class LocalPeripheralProvider:
         self._cap: Any = None
         self._cap_source: str | int | None = None
         self._cap_last_used = 0.0
+        self._cap_last_frame_mono = 0.0
+        self._cap_frames_served = 0
         self._cap_pinned = False
+        self._faceid_last_probe_at: float | None = None
 
         self._gps_thread: threading.Thread | None = None
         self._reaper_thread: threading.Thread | None = None
@@ -329,18 +332,37 @@ class LocalPeripheralProvider:
         with self._cam_lock:
             cam_active = self._cap is not None and bool(self._cap.isOpened())
             cam_src = self._cap_source if self._cap_source is not None else self._resolve_camera_source()
+            frames_served = self._cap_frames_served
+            frame_age_s = (
+                round(max(0.0, time.monotonic() - self._cap_last_frame_mono), 2)
+                if self._cap_last_frame_mono > 0
+                else None
+            )
+        tpv_mono = float(gps.get("tpv_mono") or 0.0)
+        fix_age_s = round(max(0.0, time.monotonic() - tpv_mono), 2) if tpv_mono > 0 else None
+        f_status = self.faceid_status()
+        if self._faceid_last_probe_at is not None and "last_probe_at" not in f_status:
+            f_status = {**f_status, "last_probe_at": self._faceid_last_probe_at}
         return {
             "ok": True,
             "gps": {
                 "available": gpsd_up,
                 "fix_ok": fix_ok,
+                "fix_age_s": fix_age_s,
                 "satellites": sats,
                 "satellites_total": sats_tot,
                 "source": "gpsd",
                 "detail": gps_detail,
             },
-            "faceid": self.faceid_status(),
-            "camera": {"available": cam_available, "active": cam_active, "index": self.camera_index, "source": str(cam_src)},
+            "faceid": f_status,
+            "camera": {
+                "available": cam_available,
+                "active": cam_active,
+                "index": self.camera_index,
+                "source": str(cam_src),
+                "frames_served": frames_served,
+                "frame_age_s": frame_age_s,
+            },
             "audio": {"available": True, "sample_rate": 16000, "channels": 1},
         }
 
@@ -430,6 +452,8 @@ class LocalPeripheralProvider:
                 return {"ok": False, "active": False, "source": ""}
             self._cap_pinned = True
             self._cap_last_used = time.monotonic()
+            self._cap_last_frame_mono = self._cap_last_used
+            self._cap_frames_served += 1
             with suppress(Exception):
                 cap.read()
             return {"ok": True, "active": True, "source": str(self._cap_source)}
@@ -455,6 +479,8 @@ class LocalPeripheralProvider:
             if cap is None:
                 return None
             self._cap_last_used = time.monotonic()
+            self._cap_last_frame_mono = self._cap_last_used
+            self._cap_frames_served += 1
             ok, frame = cap.read()
             if not ok or frame is None:
                 with suppress(Exception):
@@ -467,6 +493,8 @@ class LocalPeripheralProvider:
                 if not ok or frame is None:
                     return None
             self._cap_last_used = time.monotonic()
+            self._cap_last_frame_mono = self._cap_last_used
+            self._cap_frames_served += 1
         if isinstance(frame, (bytes, bytearray)):
             return bytes(frame)
         ok_enc, buf = cv2.imencode(".jpg", frame)

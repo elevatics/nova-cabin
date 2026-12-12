@@ -15,6 +15,7 @@ Role = Literal[
     "writer",
     "verifier",
     "vision",
+    "decision",
     "fallback",
     "coordinator",
     "subagent",
@@ -103,9 +104,24 @@ def redacting(cls):
 
 _DEEP_ROLES = frozenset({"coordinator", "subagent", "research"})
 _OLLAMA_DEEP_ROLES = frozenset({"coordinator", "research", "writer", "verifier", "planner"})
-_OLLAMA_DEEP_MODEL = "qwen4:latest"
+# Empirical Thor E4 ensemble defaults (eval_thor_ensemble.py):
+# Talker=qwen4:latest | Coordinator=inkling-2-mini:latest | Subagent=qwen3.8:latest
+_OLLAMA_COORDINATOR_MODEL = "inkling-2-mini:latest"
+_OLLAMA_SUBAGENT_MODEL = "qwen3.8:latest"
+_OLLAMA_DEEP_MODEL = _OLLAMA_COORDINATOR_MODEL
 _OLLAMA_FAST_MODEL = "gemma4:e4b"
+_OLLAMA_DECISION_MODEL = "d3:4b"
 _OLLAMA_EMBED_MODEL = "embeddinggemma-2:latest"
+
+
+def _default_ollama_model_for_role(role: Role) -> str:
+    if role in ("coordinator", "research", "writer", "verifier", "planner"):
+        return _OLLAMA_COORDINATOR_MODEL
+    if role == "subagent":
+        return _OLLAMA_SUBAGENT_MODEL
+    if role == "decision":
+        return _OLLAMA_DECISION_MODEL
+    return _OLLAMA_FAST_MODEL
 
 
 def _ollama_chat_model(cfg: Settings, conf: dict, role: Role, model: str, override: str):
@@ -113,7 +129,7 @@ def _ollama_chat_model(cfg: Settings, conf: dict, role: Role, model: str, overri
     bypass_pii = bypass_pii_for_endpoint("ollama", native_base)
     is_deep = role in _OLLAMA_DEEP_ROLES
     if not override and role != "fallback":
-        model = _OLLAMA_DEEP_MODEL if is_deep else _OLLAMA_FAST_MODEL
+        model = _default_ollama_model_for_role(role)
     think = cfg.ollama_think("DEEP_THINK", default=True) if is_deep else cfg.ollama_think("OLLAMA_THINK", default=False)
     try:
         from langchain_ollama import ChatOllama
@@ -162,7 +178,18 @@ def embeddings_model(cfg: Settings):
         "base_url": cfg.ollama_base_url(),
     }
     if "keep_alive" in fields:
-        kwargs["keep_alive"] = cfg.ollama_keep_alive()
+        ka = cfg.ollama_keep_alive()
+        if isinstance(ka, str):
+            raw_ka = ka.strip().lower()
+            if raw_ka.endswith("m") and raw_ka[:-1].isdigit():
+                ka = int(raw_ka[:-1]) * 60
+            elif raw_ka.endswith("h") and raw_ka[:-1].isdigit():
+                ka = int(raw_ka[:-1]) * 3600
+            elif raw_ka.endswith("s") and raw_ka[:-1].isdigit():
+                ka = int(raw_ka[:-1])
+            else:
+                ka = -1
+        kwargs["keep_alive"] = ka
     return OllamaEmbeddings(**kwargs)
 
 
@@ -176,6 +203,8 @@ def chat_model(cfg: Settings, role: Role):
     override = cfg.get(f"{prefix}_{role.upper()}_MODEL")
     if not override and role == "vision":
         override = cfg.get("OLLAMA_VLM_MODEL")
+    if not override and role == "decision":
+        override = cfg.get("DECISION_MODEL") or cfg.get("OLLAMA_DECISION_MODEL")
     if not override and role == "fallback":
         override = cfg.get("DEEP_FALLBACK_MODEL")
     if role == "fallback" and not override:

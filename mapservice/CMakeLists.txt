@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(nova-map-service C)
 
-set(MAP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../drive-os/hmi_lvgl/src/map")
+set(DOS_MAP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../drive-os/hmi_lvgl/src/map"
+    CACHE PATH "DriveOS C map sources directory")
+set(DOS_INC_DIR "${DOS_MAP_DIR}/.."
+    CACHE PATH "DriveOS hmi_lvgl/src include root")
+set(MAP_DIR "${DOS_MAP_DIR}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   set(DOS_MLN_PRESET linux-gnu-arm64-egl)
 else()
@@ -31,7 +35,7 @@ if(EXISTS "${DOS_MAPLIBRE_PREFIX}/include/maplibre_native_c.h")
     ${MAP_DIR}/route_progress.c ${MAP_DIR}/lane_layout.c ${MAP_DIR}/mapbox_url.c)
   set_target_properties(nova_map PROPERTIES C_STANDARD 23 C_EXTENSIONS ON OUTPUT_NAME nova_map)
   target_include_directories(nova_map PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../drive-os/hmi_lvgl/src"
+    "${DOS_INC_DIR}"
     "${DOS_MAPLIBRE_PREFIX}/include")
   target_link_libraries(nova_map PRIVATE
     "${DOS_MAPLIBRE_PREFIX}/lib/libmaplibre-native-c.so"

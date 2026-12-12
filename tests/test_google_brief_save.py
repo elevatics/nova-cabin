@@ -224,8 +224,17 @@ async def test_google_row_connect_cancel_and_disconnect():
     changes = []
     eng = SimpleNamespace(google=SlowGoogle())
     row = GoogleRow(eng, lambda: changes.append(1))
-    assert row.state("asha") == {"available": True, "connected": False, "email": "", "busy": False, "error": "",
-                                 "services": {}}
+    assert row.state("asha") == {
+        "available": True,
+        "connected": False,
+        "email": "",
+        "busy": False,
+        "error": "",
+        "services": {},
+        "qr_url": "",
+        "qr_image": "",
+        "app_label": "",
+    }
     await row.connect({"id": "asha"})
     assert row.state("asha")["busy"] is True
     await row.connect({"id": "ravi"})                        # one sign-in at a time

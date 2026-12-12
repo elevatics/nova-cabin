@@ -71,6 +71,7 @@ Window {
             notice: assistant.notice
             noticeCode: assistant.noticeCode
             presence: assistant.presence
+            ollamaStatus: assistant.ollamaStatus
         }
 
         Loader { id: driverSheet; active: assistant.driverOpen; source: "components/DriverSheet.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 12; anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 24; z: 40 }

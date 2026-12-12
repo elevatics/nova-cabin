@@ -18,7 +18,12 @@ Item {
     property var notice: ({})
     property string noticeCode: ""
     property var presence: ({})
+    property var ollamaStatus: ({})
     property bool noticeOpen: false
+    readonly property string ollamaState: String((ollamaStatus && ollamaStatus.state) || "")
+    readonly property int ollamaReady: Number((ollamaStatus && ollamaStatus.ready) || 0)
+    readonly property int ollamaTotal: Number((ollamaStatus && ollamaStatus.total) || 0)
+    readonly property bool ollamaVisible: ollamaTotal > 0 && (ollamaState === "warming" || ollamaState === "ready" || ollamaState === "degraded")
     readonly property bool presenceOn: {
         var p = root.presence || {}
         var state = String(p.state || "")
@@ -109,6 +114,43 @@ Item {
                     text: "SIMULATION" + (root.tour.running ? "  ·  TOUR " + root.tour.step + "/" + root.tour.total : "")
                     color: "#FFD3A3"; font.family: Theme.family; font.pixelSize: 16; font.weight: Font.Medium
                     font.letterSpacing: 1.2
+                }
+            }
+        }
+        Rectangle {          // local Ollama warming / ready indicator
+            id: ollamaPill
+            objectName: "ollamaWarmingPill"
+            visible: root.ollamaVisible && !root.simulation
+            anchors.verticalCenter: parent.verticalCenter
+            height: 32; radius: 16; width: ollamaRow.implicitWidth + 24
+            color: root.ollamaState === "ready"
+                   ? Qt.rgba(0.32, 0.85, 0.58, 0.12)
+                   : Qt.rgba(1.0, 0.72, 0.36, 0.12)
+            border.width: 1
+            border.color: root.ollamaState === "ready"
+                          ? Qt.rgba(0.32, 0.85, 0.58, 0.45)
+                          : Qt.rgba(1.0, 0.74, 0.42, 0.50)
+            Row {
+                id: ollamaRow; anchors.centerIn: parent; spacing: 8
+                Rectangle {
+                    width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                    color: root.ollamaState === "ready" ? Theme.ok : Theme.action
+                    SequentialAnimation on opacity {
+                        running: root.ollamaState === "warming"; loops: Animation.Infinite
+                        NumberAnimation { to: 0.25; duration: 650 }
+                        NumberAnimation { to: 1.0; duration: 650 }
+                    }
+                }
+                Text {
+                    objectName: "ollamaWarmingText"
+                    text: root.ollamaState === "warming"
+                          ? ("Warming models " + root.ollamaReady + "/" + root.ollamaTotal)
+                          : (root.ollamaState === "ready"
+                             ? "Models ready"
+                             : ("Models partial " + root.ollamaReady + "/" + root.ollamaTotal))
+                    color: root.ollamaState === "ready" ? "#B8F5D4" : "#FFE0B2"
+                    font.family: Theme.family; font.pixelSize: 14; font.weight: Font.Medium
+                    anchors.verticalCenter: parent.verticalCenter
                 }
             }
         }

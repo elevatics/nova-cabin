@@ -76,9 +76,20 @@ def build_backend(
     )
 
 
-def sync_driver_memory(store, pid: str, profile_text: str) -> None:
-    """Seed or refresh ``/AGENTS.md`` under ``("driver", pid)`` without leaking across profiles."""
+def sync_driver_memory(
+    store,
+    pid: str,
+    profile_text: str,
+    *,
+    user_md: str = "",
+    memory_md: str = "",
+) -> None:
+    """Seed or refresh ``/AGENTS.md``, ``/USER.md``, and ``/MEMORY.md`` under ``("driver", pid)``."""
     clean_pid = str(pid or "guest").strip() or "guest"
     body = (profile_text or "").strip() or "# Driver Memory\nNo persistent preferences recorded yet.\n"
     store.put(("driver", clean_pid), "/AGENTS.md", create_file_data(body))
-    log.debug("synced AGENTS.md for pid=%s (%d chars)", clean_pid, len(body))
+    if user_md.strip():
+        store.put(("driver", clean_pid), "/USER.md", create_file_data(user_md))
+    if memory_md.strip():
+        store.put(("driver", clean_pid), "/MEMORY.md", create_file_data(memory_md))
+    log.debug("synced AGENTS.md/USER.md/MEMORY.md for pid=%s (%d chars)", clean_pid, len(body))

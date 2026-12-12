@@ -1,6 +1,9 @@
 """Authenticated client for Nova's secured peripheral bridge daemon."""
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -10,6 +13,8 @@ import httpx
 from ..config import Settings
 from ..server import auth
 from ..server.app import is_loopback
+
+log = logging.getLogger("peripherals.client")
 
 
 @dataclass(frozen=True)
@@ -78,7 +83,11 @@ class PeripheralClient:
         self.secret = secret
         self.tls_ca = (tls_ca or "").strip() or None
         self._http_client = http_client
+        self._owned_http: httpx.AsyncClient | None = None
         self.subject = subject
+        self.consecutive_failures: int = 0
+        self.last_ok_at: float | None = None
+        self.last_error: str = ""
 
     @classmethod
     def from_settings(cls, cfg: Settings, *, http_client: httpx.AsyncClient | None = None) -> PeripheralClient | None:
@@ -97,16 +106,55 @@ class PeripheralClient:
             return "wss://" + self.base_url[len("https://"):] + clean_path
         return "ws://" + self.base_url[len("http://"):] + clean_path
 
-    async def _request(self, method: str, path: str, *, timeout: float = 5.0, headers: dict[str, str] | None = None, **kw) -> httpx.Response:
+    def _ensure_http(self) -> httpx.AsyncClient:
         if self._http_client is not None:
-            resp = await self._http_client.request(method, f"{self.base_url}{path}", headers=headers, timeout=timeout, **kw)
-            resp.raise_for_status()
-            return resp
-        verify: str | bool = self.tls_ca if self.tls_ca else True
-        async with httpx.AsyncClient(verify=verify, timeout=timeout) as client:
-            resp = await client.request(method, f"{self.base_url}{path}", headers=headers, **kw)
-            resp.raise_for_status()
-            return resp
+            return self._http_client
+        if self._owned_http is None or self._owned_http.is_closed:
+            verify: str | bool = self.tls_ca if self.tls_ca else True
+            self._owned_http = httpx.AsyncClient(
+                verify=verify,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
+            )
+        return self._owned_http
+
+    async def aclose(self) -> None:
+        if self._owned_http is not None and not self._owned_http.is_closed:
+            await self._owned_http.aclose()
+        self._owned_http = None
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "consecutive_failures": self.consecutive_failures,
+            "last_ok_at": self.last_ok_at,
+            "last_error": self.last_error,
+        }
+
+    async def _request(self, method: str, path: str, *, timeout: float = 5.0, headers: dict[str, str] | None = None, **kw) -> httpx.Response:
+        client = self._ensure_http()
+        url = f"{self.base_url}{path}"
+        max_attempts = 3 if method.upper() == "GET" else 1
+        backoffs = (0.15, 0.40)
+        for attempt in range(max_attempts):
+            try:
+                resp = await client.request(method, url, headers=headers, timeout=timeout, **kw)
+                resp.raise_for_status()
+                if self.consecutive_failures > 0:
+                    log.info("peripheral bridge recovered after %d failure(s)", self.consecutive_failures)
+                self.consecutive_failures = 0
+                self.last_ok_at = time.time()
+                self.last_error = ""
+                return resp
+            except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+                self.consecutive_failures += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+                if attempt + 1 >= max_attempts:
+                    raise
+                await asyncio.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+            except Exception as exc:
+                self.consecutive_failures += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+                raise
+        raise RuntimeError("unreachable")
 
     async def healthz(self) -> dict[str, Any]:
         return (await self._request("GET", "/healthz")).json()

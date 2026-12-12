@@ -222,14 +222,19 @@ def test_lc_models_ollama_roles_and_embeddings(monkeypatch):
     cfg = Settings({"LLM_PROVIDER": "ollama"})
     coord = chat_model(cfg, "coordinator")
     assert isinstance(coord, ChatOllama)
-    assert coord.model == "qwen4:latest"
+    assert coord.model == "inkling-2-mini:latest"
     assert coord.reasoning is True
     assert coord.keep_alive == -1
 
     sub = chat_model(cfg, "subagent")
     assert isinstance(sub, ChatOllama)
-    assert sub.model == "gemma4:e4b"
+    assert sub.model == "qwen3.8:latest"
     assert sub.reasoning is False
+
+    dec = chat_model(cfg, "decision")
+    assert isinstance(dec, ChatOllama)
+    assert dec.model == "d3:4b"
+    assert dec.reasoning is False
 
     vis = chat_model(cfg, "vision")
     assert isinstance(vis, ChatOllama)

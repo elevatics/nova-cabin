@@ -211,10 +211,26 @@ def _phonon(cfg: Settings, require_cached: bool):
         return None
 
 
+def _cuda_tts(cfg: Settings, http: httpx.AsyncClient, model_kind: str = "cuda_phonon"):
+    url = cfg.get("CUDA_TTS_URL").strip()
+    if not url:
+        return None
+    from .providers.tts_cuda import CudaRemoteTTS
+
+    return CudaRemoteTTS(url, http, model=model_kind, voice=cfg.get("PHONON_VOICE") or None)
+
+
+def _system_tts(cfg: Settings):
+    s = SystemTTS(cfg.get("SYSTEM_TTS_VOICE"))
+    return s if s.available else None
+
+
 def make_tts(cfg: Settings, http: httpx.AsyncClient):
     pref = cfg.get("TTS_PROVIDER", "auto").lower()
     cands = {
-        "phonon": lambda: _phonon(cfg, require_cached=pref == "auto"),
+        "cuda_phonon": lambda: _cuda_tts(cfg, http, "cuda_phonon"),
+        "cuda_kokoro": lambda: _cuda_tts(cfg, http, "cuda_kokoro"),
+        "phonon": lambda: _cuda_tts(cfg, http, "cuda_phonon") or _phonon(cfg, require_cached=pref == "auto"),
         "elevenlabs": lambda: cfg.get("ELEVENLABS_API_KEY") and ElevenLabsTTS(
             http, cfg.get("ELEVENLABS_API_KEY"), cfg.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM"),
             cfg.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")),
@@ -224,10 +240,10 @@ def make_tts(cfg: Settings, http: httpx.AsyncClient):
             cfg.get("OPENAI_TTS_INSTRUCTIONS")),
         "deepgram": lambda: cfg.get("DEEPGRAM_API_KEY") and DeepgramTTS(
             http, cfg.get("DEEPGRAM_API_KEY"), cfg.get("DEEPGRAM_TTS_MODEL", "aura-2-thalia-en")),
-        "system": lambda: (lambda s: s if s.available else None)(SystemTTS(cfg.get("SYSTEM_TTS_VOICE"))),
+        "system": lambda: _system_tts(cfg),
     }
     order = [pref] if pref in cands else []
-    order += [k for k in ("phonon", "elevenlabs", "openai", "deepgram", "system") if k not in order]
+    order += [k for k in ("cuda_phonon", "phonon", "elevenlabs", "openai", "deepgram", "system") if k not in order]
     for k in order:
         p = cands[k]()
         if p:

@@ -8,8 +8,10 @@ import time
 from pathlib import Path
 
 from .compaction import SUMMARY_PREFIX, compact, estimate_tokens
+from .markdown_sync import MarkdownMemorySync
 from .profile import ProfileStore, extract_facts, handle_memory_intent, profile_line
 from .store import DEFAULT_BUDGET_TOKENS, Session, SessionStore
+from .tools import install_memory_tools
 
 log = logging.getLogger("memory")
 
@@ -24,7 +26,20 @@ _SUMMARY_SYSTEM = ("Summarise this earlier part of a driver's conversation with 
 _PURGING = ("forget_all", "forget_field", "forget_value")
 FLUSH_TIMEOUT_S = 3.0
 
-__all__ = ["Memory", "ProfileStore", "Session", "SessionStore", "compact", "estimate_tokens", "memory_status"]
+__all__ = [
+    "MarkdownMemorySync",
+    "Memory",
+    "ProfileStore",
+    "Session",
+    "SessionStore",
+    "compact",
+    "estimate_tokens",
+    "memory_status",
+]
+
+
+class _StaleExtractionError(RuntimeError):
+    """Raised when memory epoch changed (e.g. forget/purge) while extraction was in flight."""
 
 
 def memory_status(path: str | Path) -> dict:
@@ -61,6 +76,7 @@ class Memory:
         self._resume_s = resume_s
         self.store: SessionStore | None = None
         self.profile: ProfileStore | None = None
+        self.md_sync: MarkdownMemorySync | None = None
         self.session: Session | None = None
         self._embedder = None
         self._turns_since_mine = 0
@@ -73,8 +89,11 @@ class Memory:
         self._summary_slot = len(engine.system_extra) - 1
         engine.system_extra.append("")
         self._profile_slot = len(engine.system_extra) - 1
+        engine.system_extra.append("")
+        self._md_slot = len(engine.system_extra) - 1
         engine.intercepts.insert(0, self.intercept)
         engine.closers.append(self.close)
+        install_memory_tools(engine, self)
         self.speak = self._speak
         if not defer:
             self._load_sync()
@@ -83,6 +102,7 @@ class Memory:
     def _load_sync(self) -> None:
         store = SessionStore(self._path)
         profile = ProfileStore(store.path)
+        md_sync = MarkdownMemorySync(store, self.driver_id)
         last = store.last_session(self.driver_id)
         if last and time.time() - last.updated_at < self._resume_s:
             session = last
@@ -90,8 +110,10 @@ class Memory:
             self._mined_id = store.max_turn_id(last.id)
         else:
             session = store.open_session(self.driver_id)
-        self.store, self.profile, self.session = store, profile, session
+        self.store, self.profile, self.md_sync, self.session = store, profile, md_sync, session
         self._embedder = self._init_embedder()
+        md_sync.ensure_files()
+        md_sync.sync_from_disk(embedder=self._embedder)
         self._set_summary_slot(store.summary(session.id))
         self._refresh_profile_line()
 
@@ -182,11 +204,88 @@ class Memory:
     def _set_summary_slot(self, summary: str) -> None:
         self.engine.system_extra[self._summary_slot] = (SUMMARY_PREFIX + summary) if summary else ""
 
+    async def remember_markdown(
+        self,
+        content: str,
+        *,
+        category: str = "memory",
+        subject: str = "",
+        ttl_days: float | None = None,
+        source: str = "voice",
+    ) -> dict:
+        if self.md_sync is None:
+            raise RuntimeError("Markdown memory sync is not loaded")
+        res = await asyncio.to_thread(
+            self.md_sync.remember,
+            content,
+            category=category,
+            subject=subject,
+            ttl_days=ttl_days,
+            source=source,
+            embedder=self._embedder,
+        )
+        await self._refresh()
+        return res
+
+    async def recall_hybrid(self, query: str = "", *, category: str = "all", limit: int = 6) -> dict:
+        if self.store is None:
+            return {"cells": [], "scenes": [], "edges": [], "profile": ""}
+        if self.md_sync is not None:
+            await asyncio.to_thread(self.md_sync.sync_from_disk, self._embedder)
+        q = (query or "").strip()
+        if not q:
+            kinds = (
+                ("user_pref",) if category == "user"
+                else ("fact", "decision", "snapshot") if category == "memory"
+                else None
+            )
+            cells = await asyncio.to_thread(self.store.list_active_cells, self.driver_id, kinds=kinds)
+            rec = await self.recall("", limit=limit)
+            prof_txt = profile_line(await asyncio.to_thread(self.profile.load)) if self.profile else ""
+            return {"cells": cells[-limit:], "scenes": rec.get("scenes", []), "edges": [], "profile": prof_txt}
+        rec = await self.recall(q, limit=limit)
+        if category == "user":
+            rec["cells"] = [c for c in rec.get("cells", []) if c.get("kind") == "user_pref"]
+        elif category == "memory":
+            rec["cells"] = [c for c in rec.get("cells", []) if c.get("kind") in ("fact", "decision", "snapshot")]
+        elif category == "digests":
+            rec["cells"] = []
+            rec["scenes"] = [s for s in rec.get("scenes", []) if str(s.get("theme", "")).startswith("session_digest:")]
+        rec["profile"] = profile_line(await asyncio.to_thread(self.profile.load)) if self.profile else ""
+        return rec
+
+    async def forget_memory(self, *, target: str = "", forget_all: bool = False, source: str = "voice") -> dict:
+        if self.store is None:
+            return {"removed_count": 0}
+        if self._mining and not self._mining.done():
+            self._mining.cancel()
+        if forget_all:
+            if self.profile is not None:
+                await asyncio.to_thread(self.profile.forget_all)
+            await self.purge()
+            await self._refresh()
+            return {"removed_count": -1, "forget_all": True, "epoch": await asyncio.to_thread(self.store.get_epoch, self.driver_id)}
+        md_res = {"removed_count": 0, "epoch": 0}
+        if self.md_sync is not None:
+            md_res = await asyncio.to_thread(self.md_sync.forget, target, forget_all=False, source=source)
+        prof_hit = False
+        if self.profile is not None and target.strip():
+            prof_hit = await asyncio.to_thread(self.profile.forget_value, target.strip())
+        await self._refresh()
+        return {**md_res, "profile_removed": prof_hit}
+
     def _refresh_profile_line(self) -> None:
         try:
             self.engine.system_extra[self._profile_slot] = profile_line(self.profile.load())
         except Exception:
             log.exception("profile unavailable")
+        try:
+            if self.md_sync is not None:
+                self.engine.system_extra[self._md_slot] = self.md_sync.prompt_context()
+            else:
+                self.engine.system_extra[self._md_slot] = ""
+        except Exception:
+            log.exception("markdown memory context unavailable")
 
     async def _refresh(self) -> None:
         await asyncio.to_thread(self._refresh_profile_line)
@@ -355,20 +454,70 @@ class Memory:
         turns = await asyncio.to_thread(self.store.texts_since, sid, self._mined_id)
         if not turns:
             return
+        start_epoch = await asyncio.to_thread(self.store.get_epoch, self.driver_id)
+        stale_detected = False
+
+        async def _guarded_extract(t):
+            nonlocal stale_detected
+            facts = await extract(t)
+            cur_epoch = await asyncio.to_thread(self.store.get_epoch, self.driver_id)
+            if cur_epoch != start_epoch:
+                stale_detected = True
+                return {}
+            return facts
+
         try:
-            await self.profile.mine(turns, extract)
+            await self.profile.mine(turns, _guarded_extract)
         except Exception:
             log.exception("profile mining failed")
+            return
+        if stale_detected:
+            log.info("discarded stale memory extraction (epoch changed from %d)", start_epoch)
+            if self.md_sync is not None:
+                await asyncio.to_thread(
+                    self.md_sync.log_audit,
+                    "mine",
+                    source="background",
+                    status="discarded_stale",
+                    detail=f"start_epoch={start_epoch}",
+                )
             return
         if self.session.id == sid:
             self._mined_id = turns[-1]["turn_id"]
         await self._refresh()
+
+    async def _write_session_digest_if_enabled(self) -> None:
+        cfg = getattr(self.engine, "cfg", None)
+        if self.md_sync is None or self.session is None or self.store is None:
+            return
+        if cfg is not None and hasattr(cfg, "flag") and not cfg.flag("SESSION_DIGEST", False):
+            return
+        if cfg is None:
+            return
+        sid = self.session.id
+        summary = await asyncio.to_thread(self.store.summary, sid)
+        if not summary:
+            turns = await asyncio.to_thread(self.store.texts_since, sid, 0)
+            if not turns:
+                return
+            snippets = [f"{t['role']}: {str(t['content'])[:120]}" for t in turns[-6:]]
+            summary = " | ".join(snippets)
+        await asyncio.to_thread(
+            self.md_sync.write_session_digest,
+            sid,
+            summary,
+            embedder=self._embedder,
+        )
 
     async def close(self) -> None:
         if self._mining and not self._mining.done():
             self._mining.cancel()
         await self.flush()
         await self.mine_now()
+        try:
+            await asyncio.wait_for(self._write_session_digest_if_enabled(), 2.5)
+        except Exception:
+            log.debug("session digest skipped on close", exc_info=True)
 
     # ── forgetting ───────────────────────────────────────────────
     async def purge(self) -> None:
@@ -381,11 +530,14 @@ class Memory:
         self._pending.clear()
         await self.flush()
         await asyncio.to_thread(self.store.purge, self.driver_id)
+        if self.md_sync is not None:
+            await asyncio.to_thread(self.md_sync.forget, forget_all=True, source="purge")
         self.session = await asyncio.to_thread(self.store.open_session, self.driver_id)
         self._mined_id = await asyncio.to_thread(self.store.max_turn_id)
         self._turns_since_mine = 0
         self.engine.messages = []
         self._set_summary_slot("")
+        self.engine.system_extra[self._md_slot] = ""
 
     # ── voice verbs ──────────────────────────────────────────────
     async def intercept(self, text: str) -> bool:

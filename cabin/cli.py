@@ -508,6 +508,18 @@ def main(argv: list[str] | None = None) -> int:
     pp.add_argument("--no-audio", action="store_true", help="disable /ws/audio duplex PCM streaming")
     pp.add_argument("--check", action="store_true", help="validate TLS/secret config and exit without starting")
 
+    kbp = sub.add_parser("kb", help="ingest or search the vehicle Knowledge Library (manuals, diagnostics, DTCs)")
+    kb_sub = kbp.add_subparsers(dest="kb_cmd", required=True)
+    kb_ing = kb_sub.add_parser("ingest", help="ingest a file or folder into the Knowledge Library")
+    kb_ing.add_argument("target", help="path to .md, .txt, .json, .pdf file or directory")
+    kb_ing.add_argument("--category", default="manual", help="manual | diagnostics | dtc")
+    kb_ing.add_argument("--db", type=Path, default=None, help="optional SQLite knowledge DB path")
+    kb_sch = kb_sub.add_parser("search", help="search the Knowledge Library")
+    kb_sch.add_argument("query", help="search query or DTC code")
+    kb_sch.add_argument("--category", default="", help="optional category filter")
+    kb_sch.add_argument("--limit", type=int, default=5)
+    kb_sch.add_argument("--db", type=Path, default=None, help="optional SQLite knowledge DB path")
+
     args, rest = ap.parse_known_args(argv)
 
     if args.cmd == "run":
@@ -540,6 +552,26 @@ def main(argv: list[str] | None = None) -> int:
             audio_enabled=not args.no_audio,
             check_only=args.check,
         )
+    if args.cmd == "kb":
+        from .agents.lc.models import embeddings_model
+        from .memory.knowledge import KnowledgeLibrary
+
+        cfg = config.Settings.load(args.env if args.env.is_file() else None)
+        emb = embeddings_model(cfg)
+        kb = KnowledgeLibrary(args.db, embedder=emb)
+        if args.kb_cmd == "ingest":
+            target = Path(args.target).expanduser()
+            if target.is_dir():
+                res = kb.ingest_dir(target, category=args.category)
+                print(json.dumps({"ingested": len(res), "files": res}, indent=2))
+            else:
+                res = kb.ingest_file(target, category=args.category)
+                print(json.dumps(res, indent=2))
+            return 0
+        if args.kb_cmd == "search":
+            hits = kb.search(args.query, category=args.category, limit=args.limit)
+            print(json.dumps({"query": args.query, "hits": hits}, indent=2))
+            return 0
     return 1
 
 

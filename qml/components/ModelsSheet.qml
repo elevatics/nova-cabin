@@ -132,6 +132,22 @@ Item {
                 }
             }
 
+            Text {
+                objectName: "ollamaTierStatus"
+                visible: !!(assistant && assistant.ollamaStatus && assistant.ollamaStatus.total > 0)
+                width: col.width
+                wrapMode: Text.WordWrap
+                text: {
+                    var st = (assistant && assistant.ollamaStatus) || ({})
+                    var bg = (st.background && st.background.length) ? (" · On-demand: " + st.background.join(", ")) : ""
+                    return "Lifecycle: " + (st.state || "idle") + " (" + (st.ready || 0) + "/" + (st.total || 0) + " foreground warmed)" + bg
+                }
+                textFormat: Text.PlainText
+                color: Theme.textDim
+                font.family: Theme.family
+                font.pixelSize: Theme.fsCaption
+            }
+
             Rectangle { width: col.width; height: 1; color: Theme.hairline }
 
             Text {

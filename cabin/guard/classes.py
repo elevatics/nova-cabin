@@ -31,6 +31,7 @@ TOOL_CLASS: dict[str, str] = {
     "mapbox_ground_location": "T0", "nav_corridor_search": "T0",
     "mapbox_corridor_pois": "T0", "mapbox_isochrone": "T0",
     "agent_task_status": "T0",
+    "memory_recall": "T0", "knowledge_search": "T0", "vlm_cabin_ask": "T0", "decision_assess": "T0",
     # UI only: opens a card, or moves a flow along without changing anything outside it
     "shop_open_place": "T1", "research_open_brief": "T1", "workspace_request_connect": "T1",
     "ui_open_vehicle_panel": "T1", "ui_dismiss_card": "T1", "nav_set_view": "T1",
@@ -46,6 +47,7 @@ TOOL_CLASS: dict[str, str] = {
     "gmail_draft_create": "T2",
     "agent_task_update": "T2", "agent_task_cancel": "T2", "respond_permission": "T2",
     "agent_workspace": "T2", "agent_nav": "T2", "agent_sales": "T2", "agent_vehicle": "T2", "agent_deep": "T2",
+    "memory_remember": "T2", "memory_forget": "T2", "cabin_snapshot_remember": "T2",
 }
 
 GOOGLE_SERVICES = ("gmail", "calendar", "drive", "docs", "tasks", "chat", "sheets", "slides", "contacts", "people")

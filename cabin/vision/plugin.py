@@ -1,10 +1,14 @@
 """Installs camera, SCRFD face tracker, debounced DMS loop, HailoVlm, and ``cabin_scene_ask``."""
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 import logging
 import os
 
 import httpx
+import numpy as np
+from PIL import Image
 
 from .camera import Camera
 from .dms import DmsLoop, HailoDmsModels
@@ -36,6 +40,25 @@ SCENE_TOOL = {
     },
 }
 
+SNAPSHOT_REMEMBER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "cabin_snapshot_remember",
+        "description": (
+            "Explicitly capture and remember a cabin camera snapshot only when the driver asks to save or "
+            "remember what is visible right now (e.g. 'remember this receipt/item/photo'). Never call passively."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note": {"type": "string", "description": "Driver's note or context for the snapshot"},
+                "question": {"type": "string", "description": "Optional question for the VLM caption"},
+            },
+            "required": [],
+        },
+    },
+}
+
 
 def _cfg_float(engine, key: str, default: float) -> float:
     raw = os.environ.get(key) or engine.cfg.get(key, "") or ""
@@ -53,7 +76,10 @@ def _cfg_str(engine, key: str, default: str) -> str:
 def install(engine) -> None:
     if (engine.cfg.get("VISION", "on") or "on").strip().lower() == "off":
         return
-    camera = Camera(cfg=engine.cfg)
+    try:
+        camera = Camera(cfg=engine.cfg)
+    except TypeError:
+        camera = Camera()
     camera.start()
     if not camera.ok:
         return
@@ -96,8 +122,60 @@ def install(engine) -> None:
                 return {"error": str(exc)}, None, None
             return {"question_id": question_id, "label": label}, None, None
 
-        tools.extend([SCENE_TOOL], {"cabin_scene_ask": cabin_scene_ask},
-                     {"cabin_scene_ask": "Looking at the cabin"})
+        async def cabin_snapshot_remember(note: str = "", question: str = ""):
+            if not camera.ok:
+                return {"error": "cabin camera unavailable"}, None, None
+            frame = camera.latest()
+            if frame is None:
+                return {"error": "no camera frame available"}, None, None
+
+            # Caption via VLM (falls back to canned seat_items prompt if vehicle is moving)
+            q_txt = (question or "").strip() or "Describe the objects or items visible in the cabin concisely."
+            try:
+                caption = await vlm.ask(frame, "free", free_text=q_txt)
+            except ValueError:
+                try:
+                    caption = await vlm.ask(frame, "seat_items")
+                except (ValueError, FileNotFoundError, ImportError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
+                    return {"error": str(exc)}, None, None
+            except (FileNotFoundError, ImportError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
+                return {"error": str(exc)}, None, None
+
+            mem = getattr(engine, "memory", None)
+            if mem is not None and getattr(mem, "md_sync", None) is not None:
+                snap_dir = mem.md_sync.snapshots_dir
+            else:
+                from ..wallet import data_dir
+                snap_dir = data_dir() / "memory" / "driver" / "snapshots"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"snap-{dt.datetime.now(dt.UTC).strftime('%Y%m%d-%H%M%S')}.jpg"
+            snap_path = snap_dir / fname
+
+            def _save_jpeg() -> None:
+                arr = np.asarray(frame)
+                if arr.dtype != np.uint8:
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                Image.fromarray(arr, mode="RGB").save(snap_path, format="JPEG", quality=88)
+
+            await asyncio.to_thread(_save_jpeg)
+            clean_note = " ".join(str(note or "").split()).strip()
+            fact_text = f"{clean_note} — {caption}".strip(" —") if clean_note else caption
+            saved_info: dict = {"saved": True, "path": str(snap_path), "caption": caption, "note": clean_note}
+            if mem is not None and hasattr(mem, "remember_markdown"):
+                rec = await mem.remember_markdown(
+                    fact_text,
+                    category="snapshot",
+                    subject=fname,
+                    source="vision_snapshot",
+                )
+                saved_info["memory"] = rec
+            return saved_info, None, None
+
+        tools.extend(
+            [SCENE_TOOL, SNAPSHOT_REMEMBER_TOOL],
+            {"cabin_scene_ask": cabin_scene_ask, "cabin_snapshot_remember": cabin_snapshot_remember},
+            {"cabin_scene_ask": "Looking at the cabin", "cabin_snapshot_remember": "Saving cabin snapshot"},
+        )
 
     async def close() -> None:
         if dms_loop is not None:

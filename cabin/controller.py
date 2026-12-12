@@ -46,6 +46,7 @@ class AssistantController(QObject):
     agentRunChanged = Signal()
     approvalChanged = Signal()
     vehiclePanelChanged = Signal()
+    ollamaStatusChanged = Signal()
     isDrivingChanged = Signal()
     toast = Signal(str)
     actionPressed = Signal(str)          # visual press feedback (autopilot)
@@ -89,6 +90,7 @@ class AssistantController(QObject):
         self._agent_run: dict = {}
         self._approval: dict = {}
         self._vehicle_panel: dict = {}
+        self._ollama_status: dict = {}
         self._is_driving: bool = False
         self.lips = None                       # LipSyncDriver, attached by main
 
@@ -148,6 +150,8 @@ class AssistantController(QObject):
             self._set("_approval", dict(value or {}), self.approvalChanged)
         elif key == "vehicle_panel":
             self._set("_vehicle_panel", dict(value or {}), self.vehiclePanelChanged)
+        elif key == "ollama_status":
+            self._set("_ollama_status", dict(value or {}), self.ollamaStatusChanged)
         elif key == "gps":
             self._set("_gps", {"fix_state": value.get("fix_state", ""), "enabled": bool(value.get("enabled", True))},
                       self.gpsChanged)
@@ -273,6 +277,9 @@ class AssistantController(QObject):
 
     def _g_vehicle_panel(self): return self._vehicle_panel
     vehiclePanel = Property("QVariantMap", _g_vehicle_panel, notify=vehiclePanelChanged)
+
+    def _g_ollama_status(self): return self._ollama_status
+    ollamaStatus = Property("QVariantMap", _g_ollama_status, notify=ollamaStatusChanged)
 
     def _g_is_driving(self): return self._is_driving
     isDriving = Property(bool, _g_is_driving, notify=isDrivingChanged)

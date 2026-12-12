@@ -87,12 +87,13 @@ class DeepCoordinatorAgent(Agent):
         self._steer_queues: dict[str, asyncio.Queue[str]] = {}
         self._dialogue_cursor: dict[str, int] = {}
 
-    async def steer(self, job_id: str, instruction: str) -> bool:
-        """Queue a mid-run steering instruction for an active deep job."""
+    def steer(self, job_id: str, instruction: str) -> bool:
+        """Queue a mid-run steering instruction synchronously for an active deep job."""
         q = self._steer_queues.get(job_id)
-        if q is None or not str(instruction or "").strip():
+        clean = str(instruction or "").strip()
+        if q is None or not clean:
             return False
-        await q.put(str(instruction).strip())
+        q.put_nowait(clean)
         return True
 
     def _dialogue_delta(self, pid: str, *, max_chars: int = 2000) -> str:
@@ -160,12 +161,42 @@ class DeepCoordinatorAgent(Agent):
         orch = getattr(self.engine, "orchestrator", None)
         broker = orch.broker if orch is not None else ElicitationBroker(self.engine)
 
+        def _emit_job_progress(text: str, data: dict[str, Any] | None = None) -> None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            if text and request.progress is not None:
+                loop.create_task(request.progress(text))
+            if data and request.update is not None:
+                loop.create_task(request.update(data))
+
         def _on_event(ev: dict[str, Any]) -> None:
             kind = ev.get("type")
             if kind == "todos":
-                adapter.set_todos(ev.get("todos") or [])
+                todos = ev.get("todos") or []
+                adapter.set_todos(todos)
+                topics = [
+                    {
+                        "title": str(t.get("content") or t.get("title") or "")[:80],
+                        "state": (
+                            "done" if str(t.get("status") or "").lower() in ("completed", "done")
+                            else "active" if str(t.get("status") or "").lower() in ("in_progress", "active")
+                            else "waiting"
+                        ),
+                    }
+                    for t in todos
+                    if isinstance(t, dict) and (t.get("content") or t.get("title"))
+                ]
+                _emit_job_progress("Planning", {"topics": topics} if topics else None)
             elif kind == "subagent":
-                adapter.update_subagent(ev.get("name", "subagent"), ev.get("status", "running"), ev.get("summary", ""))
+                name = str(ev.get("name", "subagent"))
+                status = str(ev.get("status", "running"))
+                summary = str(ev.get("summary", ""))
+                adapter.update_subagent(name, status, summary)
+                _emit_job_progress(f"Delegating {name}: {status}")
+            elif kind == "steered":
+                _emit_job_progress("Updating the plan")
 
         run_key = job_id or f"run-{id(request)}"
         steer_q: asyncio.Queue[str] = asyncio.Queue()
