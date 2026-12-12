@@ -27,6 +27,13 @@ from ..server.app import is_loopback
 
 log = logging.getLogger("peripherals.daemon")
 
+# OpenCV property ids, kept numeric so fake captures in tests need no cv2 import.
+_CAP_PROP_FRAME_WIDTH = 3
+_CAP_PROP_FRAME_HEIGHT = 4
+_CAP_PROP_FPS = 5
+_CAP_PROP_FOURCC = 6
+_FOURCC_MJPG = ord("M") | ord("J") << 8 | ord("P") << 16 | ord("G") << 24
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8770
 _FORBIDDEN_BIOMETRIC_KEYS = frozenset({"template", "templates", "descriptor", "embeddings", "faceprint", "raw_biometric"})
@@ -136,6 +143,9 @@ class LocalPeripheralProvider:
         f455_glob_fn: Callable[[str], list[str]] | None = None,
         camera_glob_fn: Callable[[str], list[str]] | None = None,
         video_capture_factory: Callable[[Any], Any] | None = None,
+        camera_width: int = 1280,
+        camera_height: int = 720,
+        camera_fps: int = 30,
     ) -> None:
         self.gps_device = gps_device
         self.camera_index = camera_index
@@ -145,6 +155,10 @@ class LocalPeripheralProvider:
         self._f455_glob = f455_glob_fn or glob.glob
         self._camera_glob = camera_glob_fn or glob.glob
         self._video_capture_factory = video_capture_factory
+        self.camera_width = int(camera_width)
+        self.camera_height = int(camera_height)
+        self.camera_fps = int(camera_fps)
+        self._cap_format: dict[str, Any] | None = None
 
         self._stop = threading.Event()
         self._gps_lock = threading.Lock()
@@ -276,11 +290,43 @@ class LocalPeripheralProvider:
             return None
         self._cap = cap
         self._cap_source = src
+        self._cap_format = self._configure_capture(cap, src)
         self._cap_last_used = time.monotonic()
         if self._reaper_thread is None or not self._reaper_thread.is_alive():
             self._reaper_thread = threading.Thread(target=self._camera_reaper_loop, name="periph-cam-idle", daemon=True)
             self._reaper_thread.start()
         return cap
+
+    def _configure_capture(self, cap: Any, src: str | int) -> dict[str, Any] | None:
+        """Ask a V4L2 camera for MJPG at the configured size; return what it accepted.
+
+        UVC webcams offer 720p30 and 1080p30 only as MJPG; the YUYV default tops out at
+        about 10 fps at 720p. The pixel format is set before the size because V4L2 lists
+        frame sizes per format. A camera that refuses keeps its defaults.
+        """
+        if not (isinstance(src, int) or str(src).startswith("/dev/video")):
+            return None
+        setter = getattr(cap, "set", None)
+        getter = getattr(cap, "get", None)
+        if setter is None or getter is None:
+            return None
+        with suppress(Exception):
+            setter(_CAP_PROP_FOURCC, _FOURCC_MJPG)
+            setter(_CAP_PROP_FRAME_WIDTH, self.camera_width)
+            setter(_CAP_PROP_FRAME_HEIGHT, self.camera_height)
+            setter(_CAP_PROP_FPS, self.camera_fps)
+        try:
+            code = int(getter(_CAP_PROP_FOURCC))
+            fmt = {
+                "fourcc": "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00") or None,
+                "width": int(getter(_CAP_PROP_FRAME_WIDTH)),
+                "height": int(getter(_CAP_PROP_FRAME_HEIGHT)),
+                "fps": round(float(getter(_CAP_PROP_FPS)), 1),
+            }
+        except Exception:  # noqa: BLE001 - cv2.error and odd backends must not block opening the camera
+            return None
+        log.info("camera %s negotiated %s", src, fmt)
+        return fmt
 
     def _camera_reaper_loop(self) -> None:
         while not self._stop.wait(5.0):
@@ -333,6 +379,7 @@ class LocalPeripheralProvider:
             cam_active = self._cap is not None and bool(self._cap.isOpened())
             cam_src = self._cap_source if self._cap_source is not None else self._resolve_camera_source()
             frames_served = self._cap_frames_served
+            cam_format = self._cap_format if cam_active else None
             frame_age_s = (
                 round(max(0.0, time.monotonic() - self._cap_last_frame_mono), 2)
                 if self._cap_last_frame_mono > 0
@@ -362,6 +409,7 @@ class LocalPeripheralProvider:
                 "source": str(cam_src),
                 "frames_served": frames_served,
                 "frame_age_s": frame_age_s,
+                "format": cam_format,
             },
             "audio": {"available": True, "sample_rate": 16000, "channels": 1},
         }
