@@ -56,6 +56,17 @@ def _v4l2_set_ctrl(device: str, ctrl_id: int, value: int) -> bool:
     finally:
         os.close(fd)
 
+def _f455_sdk_problem() -> str:
+    """Why the F455 SDK (rsid_py) can't load in this Python, or "" when it loads."""
+    try:
+        from driveos.biometrics.f455 import load_sdk
+
+        load_sdk()
+    except Exception as exc:  # noqa: BLE001 - any loader failure means no scans; report its text
+        return (str(exc) or type(exc).__name__)[:240]
+    return ""
+
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8770
 _FORBIDDEN_BIOMETRIC_KEYS = frozenset({"template", "templates", "descriptor", "embeddings", "faceprint", "raw_biometric"})
@@ -169,6 +180,8 @@ class LocalPeripheralProvider:
         camera_height: int = 720,
         camera_fps: int = 30,
         v4l2_ctrl_fn: Callable[[str, int, int], bool] | None = None,
+        preview_hub: Any = None,
+        f455_sdk_probe: Callable[[], str] | None = None,
     ) -> None:
         self.gps_device = gps_device
         self.camera_index = camera_index
@@ -182,6 +195,8 @@ class LocalPeripheralProvider:
         self.camera_height = int(camera_height)
         self.camera_fps = int(camera_fps)
         self._v4l2_ctrl = v4l2_ctrl_fn or _v4l2_set_ctrl
+        self._preview_hub = preview_hub
+        self._f455_sdk_probe = f455_sdk_probe or _f455_sdk_problem
         self._cap_format: dict[str, Any] | None = None
 
         self._stop = threading.Event()
@@ -473,13 +488,14 @@ class LocalPeripheralProvider:
         hits = self._f455_devices()
         sdk_ok = importlib.util.find_spec("rsid_py") is not None
         if hits:
-            suffix = "SDK ok" if sdk_ok else "USB detected"
+            problem = self._f455_sdk_probe()
             return {
-                "available": True,
+                "available": not problem,
                 "backend": "f455",
                 "device": hits[0],
-                "sdk_ready": sdk_ok,
-                "detail": f"F455 connected ({suffix}; templates stay on device)",
+                "sdk_ready": not problem,
+                "detail": f"F455 connected but its SDK can't load: {problem}" if problem
+                else "F455 connected (SDK ok; templates stay on device)",
             }
         return {
             "available": False,
@@ -489,9 +505,32 @@ class LocalPeripheralProvider:
             "detail": "F455 USB device not detected",
         }
 
+    def faceid_preview_frame(self) -> bytes | None:
+        """The newest F455 preview square, only while a scan is streaming it.
+
+        DriveOS fills its preview hub during ``authenticate`` in this process. The last frame stays in that
+        hub's RAM after the scan, so the live flag, not the frame, decides whether anything is returned.
+        """
+        hub = self._preview_hub
+        if hub is None:
+            try:
+                from driveos.biometrics.preview import HUB as hub
+            except Exception:  # noqa: BLE001 - no DriveOS means no preview, never an error
+                return None
+        try:
+            if not hub.snapshot().get("preview"):
+                return None
+            frame = hub.last_frame
+        except Exception:  # noqa: BLE001
+            return None
+        return bytes(frame) if frame else None
+
     def faceid_authenticate(self, timeout_s: float = 5.0) -> dict[str, Any]:
         hits = self._f455_devices()
-        if hits:
+        problem = self._f455_sdk_probe() if hits else ""
+        if problem:
+            log.warning("F455 scan refused, SDK can't load: %s", problem)
+        elif hits:
             try:
                 from driveos.biometrics.f455 import F455Client
 
@@ -512,13 +551,13 @@ class LocalPeripheralProvider:
                     }
                 )
             except Exception as exc:  # noqa: BLE001
-                log.debug("F455 SDK authenticate unavailable: %s", exc)
+                log.warning("F455 SDK authenticate failed: %s", exc)
         return {
             "authenticated": False,
             "driver_id": None,
             "confidence": 0.0,
             "spoof_detected": False,
-            "available": bool(hits),
+            "available": False,
             "status": "Unavailable",
             "reason": "f455_unavailable",
         }
@@ -684,6 +723,15 @@ def create_app(
             pass
         res = _sanitize_faceid(await asyncio.to_thread(provider.faceid_authenticate, timeout_s))
         return JSONResponse(res)
+
+    @app.get("/api/faceid/preview")
+    async def faceid_preview(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        read = getattr(provider, "faceid_preview_frame", None)
+        frame = await asyncio.to_thread(read) if read is not None else None
+        if not frame:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return Response(content=frame, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/camera/frame")
     async def camera_frame(request: Request, format: str = "jpeg"):

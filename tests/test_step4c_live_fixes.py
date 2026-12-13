@@ -156,6 +156,7 @@ def test_f455_usb_probe_and_warm_camera_endpoints():
         f455_glob_fn=f455_glob,
         camera_glob_fn=cam_glob,
         video_capture_factory=_FakeCap,
+        f455_sdk_probe=lambda: "",
     )
     app = create_peripheral_app(prov, SECRET)
     hdr = {}

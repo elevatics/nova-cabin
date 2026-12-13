@@ -32,7 +32,11 @@ from cabin.icons import IconProvider
 from cabin.lipsync import LipSyncDriver
 from cabin.nav.live_map import NovaMapProvider
 from cabin.pipeline.logs import route_pipecat_logging
-from cabin.services.face_preview import FacePreviewProvider
+from cabin.services.face_preview import (
+    FacePreviewProvider,
+    RemoteFacePreview,
+    remote_preview_fetcher,
+)
 from cabin.sim import TOUR, demo_card
 from cabin.telemetry.qt import make as make_diagnostics
 
@@ -187,7 +191,8 @@ def main() -> int:
     engine = QQmlApplicationEngine()
     engine.addImageProvider("icons", IconProvider())
     engine.addImageProvider("novamap", NovaMapProvider())
-    engine.addImageProvider("facepreview", FacePreviewProvider())
+    preview_fetch = remote_preview_fetcher(cfg)
+    engine.addImageProvider("facepreview", FacePreviewProvider(RemoteFacePreview(preview_fetch) if preview_fetch else None))
     ctx = engine.rootContext()
     ctx.setContextProperty("assistant", ctrl)
     ctx.setContextProperty("showPerf", args.fps or args.diagnostics)

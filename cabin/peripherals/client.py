@@ -178,6 +178,11 @@ class PeripheralClient:
         )
         return resp.json()
 
+    async def get_faceid_preview(self) -> bytes | None:
+        """The F455 preview square (DriveOS RGB565 frame) while a scan runs, or None between scans."""
+        resp = await self._request("GET", "/api/faceid/preview", headers=self.auth_headers(), timeout=1.0)
+        return bytes(resp.content) if resp.status_code == 200 and resp.content else None
+
     async def get_camera_frame(self) -> bytes:
         resp = await self._request("GET", "/api/camera/frame", headers=self.auth_headers(), timeout=5.0)
         return bytes(resp.content)
