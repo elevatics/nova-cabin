@@ -12,7 +12,9 @@ import glob
 import importlib.util
 import json
 import logging
+import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -33,6 +35,26 @@ _CAP_PROP_FRAME_HEIGHT = 4
 _CAP_PROP_FPS = 5
 _CAP_PROP_FOURCC = 6
 _FOURCC_MJPG = ord("M") | ord("J") << 8 | ord("P") << 16 | ord("G") << 24
+# V4L2 "exposure_dynamic_framerate": when on, UVC cameras halve their frame rate in low light.
+_V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903
+_VIDIOC_S_CTRL = 0xC008561C  # _IOWR('V', 28, struct v4l2_control)
+
+
+def _v4l2_set_ctrl(device: str, ctrl_id: int, value: int) -> bool:
+    """Set one V4L2 control on a device node; False when the node or control is missing."""
+    try:
+        import fcntl
+
+        fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    except (ImportError, OSError):
+        return False
+    try:
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, struct.pack("<Ii", ctrl_id, value))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8770
@@ -146,6 +168,7 @@ class LocalPeripheralProvider:
         camera_width: int = 1280,
         camera_height: int = 720,
         camera_fps: int = 30,
+        v4l2_ctrl_fn: Callable[[str, int, int], bool] | None = None,
     ) -> None:
         self.gps_device = gps_device
         self.camera_index = camera_index
@@ -158,6 +181,7 @@ class LocalPeripheralProvider:
         self.camera_width = int(camera_width)
         self.camera_height = int(camera_height)
         self.camera_fps = int(camera_fps)
+        self._v4l2_ctrl = v4l2_ctrl_fn or _v4l2_set_ctrl
         self._cap_format: dict[str, Any] | None = None
 
         self._stop = threading.Event()
@@ -302,9 +326,13 @@ class LocalPeripheralProvider:
 
         UVC webcams offer 720p30 and 1080p30 only as MJPG; the YUYV default tops out at
         about 10 fps at 720p. The pixel format is set before the size because V4L2 lists
-        frame sizes per format. A camera that refuses keeps its defaults.
+        frame sizes per format. A camera that refuses keeps its defaults. Low-light frame
+        rate drop is turned off so frame timing stays steady; ``constant_fps`` says
+        whether that took.
         """
-        if not (isinstance(src, int) or str(src).startswith("/dev/video")):
+        # Device nodes only: /dev/videoN and the /dev/v4l/by-id|by-path links that
+        # find a camera by model. Files and stream URLs keep their encoded format.
+        if not (isinstance(src, int) or str(src).startswith("/dev/")):
             return None
         setter = getattr(cap, "set", None)
         getter = getattr(cap, "get", None)
@@ -325,6 +353,8 @@ class LocalPeripheralProvider:
             }
         except Exception:  # noqa: BLE001 - cv2.error and odd backends must not block opening the camera
             return None
+        device = f"/dev/video{src}" if isinstance(src, int) else str(src)
+        fmt["constant_fps"] = bool(self._v4l2_ctrl(device, _V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0))
         log.info("camera %s negotiated %s", src, fmt)
         return fmt
 
