@@ -80,7 +80,7 @@ def test_subagents_least_privilege_and_conditional_mda(tmp_path):
     cfg_no_mda = _make_cfg()
     engine = _make_engine(cfg_no_mda)
     fake_m = _FakeToolChatModel(messages=iter([AIMessage(content="ok")]))
-    specs = asyncio.run(build_subagents(engine, cfg_no_mda, pid="nsk", subagent_model=fake_m))
+    specs = asyncio.run(build_subagents(engine, cfg_no_mda, pid="driver1", subagent_model=fake_m))
     names = [s["name"] for s in specs]
     assert names == ["vss-vehicle", "navigation-mapbox", "sales-wallet", "google-workspace", "research-local"]
 
@@ -92,7 +92,7 @@ def test_subagents_least_privilege_and_conditional_mda(tmp_path):
     assert "shop_request_checkout" in sales["interrupt_on"]
 
     cfg_with_mda = _make_cfg(MDA_RESEARCH_URL="https://mda.example.invalid")
-    specs2 = asyncio.run(build_subagents(engine, cfg_with_mda, pid="nsk", subagent_model=fake_m))
+    specs2 = asyncio.run(build_subagents(engine, cfg_with_mda, pid="driver1", subagent_model=fake_m))
     assert "research-mda" in [s["name"] for s in specs2]
 
 

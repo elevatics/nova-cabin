@@ -60,6 +60,10 @@ allow-direct-references = true
 packages = ["cabin"]
 
 [tool.uv]
+# Build each host's venv from its system Python: native SDKs (JetPack's CUDA/TensorRT bindings,
+# the F455's rsid_py) are compiled against it. uv falls back to a managed Python when the system one
+# is outside requires-python.
+python-preference = "system"
 environments = [
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
   "sys_platform == 'linux' and platform_machine == 'aarch64'",
