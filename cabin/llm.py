@@ -17,6 +17,7 @@ import httpx
 
 from .guard import bypass_pii_for_endpoint, get_redactor
 from .think_filter import ThinkStripper
+from .trt_broker.openai_transport import shared_trt_async_http_client
 
 log = logging.getLogger("llm")
 
@@ -28,6 +29,8 @@ class LLMError(RuntimeError):
 class ChatClient:
     def __init__(self, http: httpx.AsyncClient, conf: dict, cfg=None) -> None:
         self.http = http
+        # The caller owns ``http`` and its lifetime; the daemon socket needs its own transport, shared per process.
+        self._wire = shared_trt_async_http_client(conf["socket"], "voice_rt") if conf["provider"] == "trt_edgellm" else http
         self._cfg = cfg
         self.provider = conf["provider"]
         self.label = conf["label"]
@@ -67,7 +70,7 @@ class ChatClient:
         red = get_redactor()
         bypass_pii = self._bypass_pii
         restore_text = None if bypass_pii else red.stream_restorer()
-        strip_think = self.provider == "ollama" and self.think is not True
+        strip_think = self.provider in ("ollama", "trt_edgellm") and self.think is not True
         think_stripper = ThinkStripper() if strip_think else None
         out_messages = messages if bypass_pii else red.redact_messages(messages)
         body: dict = {"model": self.model, "messages": out_messages, "stream": True}
@@ -93,7 +96,7 @@ class ChatClient:
         finish = None
         usage = None
         for attempt in (0, 1):
-            async with self.http.stream("POST", f"{self.base}/chat/completions", json=body,
+            async with self._wire.stream("POST", f"{self.base}/chat/completions", json=body,
                                         headers=self._headers(), timeout=httpx.Timeout(60, connect=10)) as r:
                 if r.status_code >= 400:
                     detail = (await r.aread()).decode(errors="ignore")[:400]

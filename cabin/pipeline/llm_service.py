@@ -31,7 +31,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 import httpx
-from openai import BadRequestError
+from openai import AsyncOpenAI, BadRequestError
 from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -44,6 +44,8 @@ from pipecat.services.openrouter.llm import OpenRouterLLMService
 from ..config import Settings
 from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
 from ..think_filter import ThinkStripper
+from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
+from ..trt_broker.openai_transport import shared_trt_async_http_client
 
 log = logging.getLogger("pipeline.llm")
 
@@ -380,6 +382,19 @@ class CabinOllamaLLMService(CabinLLMMixin, OpenAILLMService):
         return params
 
 
+class CabinTrtLLMService(CabinLLMMixin, OpenAILLMService):
+    """The local TensorRT Edge-LLM daemon, reached over its Unix socket on the voice lane."""
+
+    def __init__(self, *args, sock_path: str, **kwargs) -> None:
+        self._sock_path = sock_path
+        super().__init__(*args, **kwargs)
+
+    def create_client(self, *args, **kwargs):
+        return AsyncOpenAI(api_key="local", base_url=TRT_BASE_URL, max_retries=0,
+                           timeout=httpx.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
+                           http_client=shared_trt_async_http_client(self._sock_path, "voice_rt"))
+
+
 def _groq():
     from pipecat.services.groq.llm import GroqLLMService
     return type("CabinGroqLLMService", (CabinLLMMixin, GroqLLMService), {})
@@ -436,6 +451,12 @@ def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_e
         kwargs["bypass_pii"] = bypass_pii_for_endpoint(provider, conf["base_url"])
         kwargs["strip_think"] = think is not True
         kwargs["send_usage"] = True
+    elif provider == "trt_edgellm":
+        cls = CabinTrtLLMService
+        kwargs["sock_path"] = conf["socket"]
+        kwargs["bypass_pii"] = bypass_pii_for_endpoint(provider, conf["base_url"])
+        kwargs["strip_think"] = str(conf.get("reasoning_effort") or "").strip().lower() in ("", "none", "off")
+        kwargs["send_usage"] = True
     else:
         raise NotImplementedError(f"LLM_PIPELINE=pipecat does not drive {provider!r} yet")
     kwargs["base_url"] = conf["base_url"]
@@ -450,5 +471,5 @@ def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_e
     return cls(**kwargs)
 
 
-__all__ = ["CabinLLMMixin", "CabinLLMService", "CabinOllamaLLMService", "CabinOpenRouterLLMService",
+__all__ = ["CabinLLMMixin", "CabinLLMService", "CabinOllamaLLMService", "CabinOpenRouterLLMService", "CabinTrtLLMService",
            "make_llm_service", "normalise_tool_calls", "rejects_stream_options"]

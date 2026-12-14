@@ -354,6 +354,9 @@ def probe_webcam(ctx: Ctx) -> list[Check]:
 
 
 def probe_hailo(ctx: Ctx) -> list[Check]:
+    provider = ctx.cfg("LLM_PROVIDER", "").strip().lower()
+    if provider in ("ollama", "trt_edgellm"):
+        return [Check("Hailo / HailoRT", "ok", f"not required (LLM_PROVIDER={provider})", "", False)]
     out = ctx.run(["hailortcli", "fw-control", "identify"], 4.0)
     if out is None:
         return [Check("Hailo / HailoRT", "degraded", "hailortcli not available or no device; cloud brain only",
@@ -423,11 +426,12 @@ def probe_map(ctx: Ctx) -> list[Check]:
 
 def probe_keys(ctx: Ctx) -> list[Check]:
     rows = []
-    is_ollama = ctx.cfg("LLM_PROVIDER", "openrouter").strip().lower() == "ollama"
+    provider = ctx.cfg("LLM_PROVIDER", "openrouter").strip().lower()
+    is_local = provider in ("ollama", "trt_edgellm")
     for name, required in KEYS:
         have = bool(ctx.cfg(name))
-        if name == "OPENROUTER_API_KEY" and is_ollama and not have:
-            rows.append(Check(f"key {name}", "ok", "not required (LLM_PROVIDER=ollama)", "", False))
+        if name == "OPENROUTER_API_KEY" and is_local and not have:
+            rows.append(Check(f"key {name}", "ok", f"not required (LLM_PROVIDER={provider})", "", False))
             continue
         rows.append(Check(f"key {name}", "ok" if have else ("missing" if required else "degraded"),
                           "set" if have else "not set",
@@ -453,6 +457,24 @@ def probe_ollama(ctx: Ctx) -> list[Check]:
     ] if (ok_ps and isinstance(ps_data, dict)) else []
     detail = f"{base} ({n_tags} installed, {len(loaded)} loaded" + (f": {', '.join(loaded[:4])})" if loaded else ")")
     return [Check("Ollama", "ok", detail, "", True)]
+
+
+def probe_trt_daemon(ctx: Ctx) -> list[Check]:
+    if ctx.cfg("LLM_PROVIDER", "").strip().lower() != "trt_edgellm":
+        return []
+    from cabin.config import Settings
+    from cabin.trt_broker import client as trt_client
+    sock = Settings({"TRT_DAEMON_SOCK": ctx.cfg("TRT_DAEMON_SOCK")}).trt_daemon_sock()
+    try:
+        health = trt_client.health_sync(sock, 2.0)
+    except trt_client.TrtError as e:
+        return [Check("TRT daemon", "missing", e.message, "start `nova trt-daemon`", True)]
+    engines = health.get("engines") or {}
+    down = [role for role, e in engines.items() if not (e or {}).get("ready")]
+    if down or not engines:
+        return [Check("TRT daemon", "degraded", f"{sock}: not ready: {', '.join(down) or 'no engines'}",
+                      "wait for the engines to load or check the daemon log", True)]
+    return [Check("TRT daemon", "ok", f"{sock}: {', '.join(engines)} ready", "", True)]
 
 
 def probe_cuda_stt(ctx: Ctx) -> list[Check]:
@@ -520,8 +542,9 @@ def probe_network(ctx: Ctx) -> list[Check]:
     ok, detail = ctx.head("https://openrouter.ai", 3.0)
     if ok:
         return [Check("network", "ok", f"openrouter.ai {detail}")]
-    if ctx.cfg("LLM_PROVIDER", "").strip().lower() == "ollama":
-        return [Check("network", "ok", f"offline ok (LLM_PROVIDER=ollama; openrouter.ai {detail})")]
+    provider = ctx.cfg("LLM_PROVIDER", "").strip().lower()
+    if provider in ("ollama", "trt_edgellm"):
+        return [Check("network", "ok", f"offline ok (LLM_PROVIDER={provider}; openrouter.ai {detail})")]
     return [Check("network", "degraded", f"openrouter.ai unreachable ({detail})",
                   "check the Wi-Fi or ethernet link; cloud brain, maps and search need it")]
 
@@ -564,7 +587,7 @@ def probe_temp(ctx: Ctx) -> list[Check]:
 PROBES: list[tuple[str, Callable[[Ctx], list[Check]]]] = [
     ("mic", probe_mic), ("echo path", probe_echo), ("speaker", probe_speaker), ("F455", probe_f455),
     ("GPS", probe_gps), ("webcam", probe_webcam), ("Hailo", probe_hailo), ("models", probe_models),
-    ("Ollama", probe_ollama), ("CUDA STT", probe_cuda_stt), ("peripheral bridge", probe_peripheral_bridge),
+    ("Ollama", probe_ollama), ("TRT daemon", probe_trt_daemon), ("CUDA STT", probe_cuda_stt), ("peripheral bridge", probe_peripheral_bridge),
     ("map service", probe_map), ("keys", probe_keys), ("vault", probe_vault), ("memory", probe_memory),
     ("network", probe_network), ("disk", probe_disk),
     ("/tmp", probe_tmp), ("temperature", probe_temp),

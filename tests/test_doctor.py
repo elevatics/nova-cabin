@@ -294,3 +294,63 @@ def test_mic_named_raw_hw_falls_back_to_pipewire_like_the_app():
     devs = {"input": ([XVF, *PW], "default")}
     r = doctor.probe_mic(_ctx(devices=devs, AUDIO_INPUT_DEVICE="xvf3800"))[0]
     assert r.state == "ok" and r.detail.startswith("pipewire")
+
+
+@pytest.mark.parametrize("prov", ["ollama", "trt_edgellm"])
+def test_hailo_not_required_on_gpu_providers(prov):
+    rows = doctor.probe_hailo(_ctx(LLM_PROVIDER=prov))
+    assert rows[0].state == "ok" and rows[0].required is False
+    assert f"not required (LLM_PROVIDER={prov})" in rows[0].detail
+
+
+def test_hailo_still_probed_for_cloud():
+    rows = doctor.probe_hailo(_ctx(LLM_PROVIDER="openrouter"))
+    assert rows[0].state == "degraded"
+
+
+@pytest.mark.parametrize("prov", ["ollama", "trt_edgellm"])
+def test_openrouter_key_not_required_for_local_providers(prov):
+    rows = {c.name: c for c in doctor.probe_keys(_ctx(LLM_PROVIDER=prov))}
+    row = rows["key OPENROUTER_API_KEY"]
+    assert row.state == "ok" and row.required is False
+    assert f"not required (LLM_PROVIDER={prov})" in row.detail
+
+
+@pytest.mark.parametrize("prov", ["ollama", "trt_edgellm"])
+def test_network_offline_ok_for_local_providers(prov):
+    ctx = _ctx(LLM_PROVIDER=prov)
+    ctx.head = lambda u, t: (False, "timeout")
+    row = doctor.probe_network(ctx)[0]
+    assert row.state == "ok" and f"LLM_PROVIDER={prov}" in row.detail
+
+
+def _trt_health(monkeypatch, result=None, error=None):
+    from cabin.trt_broker import client
+
+    def fake(sock, timeout=2.0):
+        if error:
+            raise error
+        return result
+
+    monkeypatch.setattr(client, "health_sync", fake)
+
+
+def test_trt_daemon_probe_skipped_for_other_providers():
+    assert doctor.probe_trt_daemon(_ctx(LLM_PROVIDER="ollama")) == []
+
+
+def test_trt_daemon_probe_missing_when_not_running(monkeypatch):
+    from cabin.trt_broker.client import TrtError
+    _trt_health(monkeypatch, error=TrtError("not_running", "nova-trt-daemon is not running at /x"))
+    [row] = doctor.probe_trt_daemon(_ctx(LLM_PROVIDER="trt_edgellm"))
+    assert row.state == "missing" and "nova trt-daemon" in row.fix and row.required
+
+
+def test_trt_daemon_probe_ok_and_degraded(monkeypatch):
+    engines = {"main": {"ready": True, "model": "m"}, "vlm": {"ready": True, "model": "v"}}
+    _trt_health(monkeypatch, {"ok": True, "engines": engines})
+    [row] = doctor.probe_trt_daemon(_ctx(LLM_PROVIDER="trt_edgellm"))
+    assert row.state == "ok" and "main" in row.detail
+    engines["vlm"] = {"ready": False, "model": "v", "error": "boom"}
+    [row] = doctor.probe_trt_daemon(_ctx(LLM_PROVIDER="trt_edgellm"))
+    assert row.state == "degraded" and "vlm" in row.detail and "main" not in row.detail.split("not ready:")[1]

@@ -53,6 +53,10 @@ from cabin.thor_hw import (
     percentile,
 )
 from cabin.tools import SCHEMAS as CABIN_SCHEMAS
+from cabin.trt_broker.client import TrtClient
+
+TRT_DEFAULT_MODELS = ("main",)
+TRT_ROLES = frozenset({"main", "vlm", "router"})
 
 STAGE1_DEFAULT_MODELS = (
     "inkling-2-mini:latest",
@@ -454,8 +458,32 @@ async def verify_models_resident(
     return len(missing) == 0, missing, total_bytes / (1024 ** 3)
 
 
+async def _unload_all(client: Any, http: httpx.AsyncClient) -> None:
+    if client.manages_residency:
+        await unload_all_loaded(http, client.base_url)
+
+
+async def _unload_model(client: Any, http: httpx.AsyncClient, model: str) -> None:
+    if client.manages_residency:
+        await unload_ollama_model(http, client.base_url, model)
+
+
+async def _verify_resident(client: Any, http: httpx.AsyncClient, required: set[str]) -> tuple[bool, list[str], float]:
+    if not client.manages_residency:
+        return True, [], 0.0
+    return await verify_models_resident(http, client.base_url, required, offline=client.offline)
+
+
+async def _loaded_vram_gb(client: Any, http: httpx.AsyncClient) -> float:
+    if not client.manages_residency:
+        return 0.0
+    return await get_loaded_vram_gb(http, client.base_url)
+
+
 class OllamaNativeClient:
     """Thin streaming client over native Ollama ``/api/chat`` (supports ``think=bool`` directly)."""
+
+    manages_residency = True
 
     def __init__(self, base_url: str, *, offline: bool = False) -> None:
         self.base_url = base_url.rstrip("/")
@@ -639,6 +667,177 @@ class OllamaNativeClient:
             "thinking_tokens": thinking_tokens,
             "thinking_seen": thinking_seen or thinking_tokens > 0,
             "prompt_tokens": prompt_eval_count,
+            "thinking_leaked": leaked_spoken,
+        }
+
+
+class TrtEvalClient:
+    """Streaming client over the local TensorRT Edge-LLM daemon socket; same contract as ``OllamaNativeClient``."""
+
+    manages_residency = False
+    base_url = ""
+
+    def __init__(self, sock_path: str, *, offline: bool = False, timeout_s: float | None = None) -> None:
+        self.sock_path = sock_path
+        self.offline = offline
+        self.timeout_s = timeout_s
+
+    @staticmethod
+    def _body(model: str, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
+              think: bool, max_tokens: int) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": bool(think)},
+        }
+        if tools:
+            body["tools"] = tools
+        return body
+
+    async def warmup(self, http: httpx.AsyncClient, model: str, *, think: bool = False, keep_alive: str = "5m") -> float:
+        t0 = time.perf_counter()
+        if self.offline:
+            return 12.0
+        body = self._body(model, [{"role": "user", "content": "Reply with OK."}], tools=None, think=think, max_tokens=8)
+
+        async def drain() -> None:
+            async for _ in TrtClient(self.sock_path).chat_completions(body, lane="voice_rt"):
+                pass
+
+        await asyncio.wait_for(drain(), self.timeout_s if self.timeout_s is not None else 300.0)
+        return (time.perf_counter() - t0) * 1000.0
+
+    async def chat_stream(
+        self,
+        http: httpx.AsyncClient,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        think: bool = False,
+        keep_alive: str = "5m",
+        max_tokens: int = 384,
+    ) -> dict[str, Any]:
+        if self.offline:
+            return _offline_chat_response(model, messages, tools=tools, think=think)
+        return await asyncio.wait_for(
+            self._chat_stream(model, messages, tools=tools, think=think, max_tokens=max_tokens),
+            self.timeout_s if self.timeout_s is not None else 180.0,
+        )
+
+    async def _chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        think: bool,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        stripper = ThinkStripper()
+        raw_parts: list[str] = []
+        clean_parts: list[str] = []
+        thinking_parts: list[str] = []
+        calls: dict[int, dict[str, Any]] = {}
+        ttft_ms: float | None = None
+        first_clause_ms: float | None = None
+        first_tok_ms: float | None = None
+        last_tok_ms = 0.0
+        prompt_tokens = 0
+        output_tokens = 0
+        thinking_seen = False
+
+        body = self._body(model, messages, tools=tools, think=think, max_tokens=max_tokens)
+        async for chunk in TrtClient(self.sock_path).chat_completions(body, lane="voice_rt"):
+            usage = chunk.get("usage")
+            if usage:
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                output_tokens = int(usage.get("completion_tokens") or 0)
+            for choice in chunk.get("choices") or ():
+                delta = choice.get("delta") or {}
+                now_ms = (time.perf_counter() - t0) * 1000.0
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning:
+                    thinking_seen = True
+                    thinking_parts.append(str(reasoning))
+                text = str(delta.get("content") or "")
+                if text:
+                    raw_parts.append(text)
+                    if "<think" in text.lower():
+                        thinking_seen = True
+                    if first_tok_ms is None:
+                        first_tok_ms = now_ms
+                    last_tok_ms = now_ms
+                    cleaned = stripper(text)
+                    if cleaned:
+                        if ttft_ms is None:
+                            ttft_ms = now_ms
+                        clean_parts.append(cleaned)
+                        if first_clause_ms is None:
+                            joined_so_far = "".join(clean_parts)
+                            if CLAUSE_PUNCT_RE.search(joined_so_far) or len(joined_so_far.split()) >= 8:
+                                first_clause_ms = now_ms
+                for tc in delta.get("tool_calls") or ():
+                    slot = calls.setdefault(int(tc.get("index") or 0), {"id": "", "name": "", "args": ""})
+                    fn = tc.get("function") or {}
+                    slot["id"] = tc.get("id") or slot["id"]
+                    slot["name"] = fn.get("name") or slot["name"]
+                    slot["args"] += str(fn.get("arguments") or "")
+
+        tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(calls):
+            slot = calls[idx]
+            try:
+                args = json.loads(slot["args"]) if slot["args"] else {}
+            except json.JSONDecodeError:
+                args = {}
+            tool_calls.append({
+                "id": slot["id"] or f"call_{len(tool_calls)}",
+                "name": str(slot["name"]),
+                "args": args if isinstance(args, dict) else {},
+            })
+
+        tail = stripper.flush()
+        if tail:
+            clean_parts.append(tail)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        clean_text = "".join(clean_parts).strip()
+        raw_text = "".join(raw_parts)
+        if ttft_ms is None:
+            ttft_ms = total_ms
+        if first_clause_ms is None:
+            first_clause_ms = total_ms
+        decode_s = (last_tok_ms - first_tok_ms) / 1000.0 if first_tok_ms is not None else 0.0
+        decode_tps = ((output_tokens - 1) / decode_s) if decode_s > 0 and output_tokens > 1 else 0.0
+        prefill_tps = (prompt_tokens / (ttft_ms / 1000.0)) if ttft_ms > 0 and prompt_tokens > 0 else 0.0
+        explicit_thinking_txt = "".join(thinking_parts)
+        explicit_think_toks = (
+            max(len(thinking_parts), int(len(explicit_thinking_txt.split()) * 1.35)) if explicit_thinking_txt else 0
+        )
+        tag_think_toks = 0
+        for m_think in re.findall(r"<think>(.*?)</think>", raw_text, flags=re.IGNORECASE | re.DOTALL):
+            tag_think_toks += max(1, int(len(m_think.split()) * 1.35))
+        thinking_tokens = explicit_think_toks + tag_think_toks
+        leaked_spoken = "<think" in clean_text.lower() or "</think>" in clean_text.lower()
+        return {
+            "text": clean_text,
+            "raw_text": raw_text,
+            "tool_calls": tool_calls,
+            "ttft_ms": ttft_ms,
+            "first_clause_ms": first_clause_ms,
+            "total_ms": total_ms,
+            "tok_per_s": decode_tps,
+            "decode_tok_per_s": decode_tps,
+            "prefill_tok_per_s": prefill_tps,
+            "output_tokens": output_tokens,
+            "thinking_tokens": thinking_tokens,
+            "thinking_seen": thinking_seen or thinking_tokens > 0,
+            "prompt_tokens": prompt_tokens,
             "thinking_leaked": leaked_spoken,
         }
 
@@ -960,7 +1159,7 @@ def _exec_sdv_tool(name: str, args: dict[str, Any], *, state: dict[str, Any]) ->
 
 
 async def _run_sdv_dialog(
-    client: OllamaNativeClient,
+    client: OllamaNativeClient | TrtEvalClient,
     http: httpx.AsyncClient,
     model: str,
     prompt: str,
@@ -1032,7 +1231,7 @@ async def _run_sdv_dialog(
 
 
 async def evaluate_stage1_model(
-    client: OllamaNativeClient,
+    client: OllamaNativeClient | TrtEvalClient,
     http: httpx.AsyncClient,
     model: str,
     tool_cases: list[dict[str, Any]],
@@ -1042,7 +1241,7 @@ async def evaluate_stage1_model(
     repeats: int = 3,
 ) -> Stage1ModelReport:
     sampler = hw_sampler or ThorHardwareSampler(interval_ms=100, offline=client.offline)
-    await unload_all_loaded(http, client.base_url)
+    await _unload_all(client, http)
     try:
         cold_ms = await client.warmup(http, model, think=False, keep_alive="15m")
     except Exception as exc:  # noqa: BLE001
@@ -1315,7 +1514,7 @@ async def evaluate_stage1_model(
         if rep_agg_hw.ram_peak_mb is not None:
             rep_peak_ram.append(rep_agg_hw.ram_peak_mb)
 
-    await unload_ollama_model(http, client.base_url, model)
+    await _unload_model(client, http, model)
     agg_hw = aggregate_hw_summaries(all_hw_windows)
 
     fc_p50_all = percentile(all_clauses, 50.0) or 0.0
@@ -1380,7 +1579,7 @@ async def evaluate_stage1_model(
 # ── Stage 2 Compound Ensemble Evaluation ──────────────────────────────────────
 
 async def evaluate_ensemble(
-    client: OllamaNativeClient,
+    client: OllamaNativeClient | TrtEvalClient,
     http: httpx.AsyncClient,
     ensemble_id: str,
     spec: dict[str, Any],
@@ -1396,7 +1595,7 @@ async def evaluate_ensemble(
     coordinator = spec["coordinator"]
     subagent = spec["subagent"]
     # Always start clean so cold_load_s and peak RAM reflect only this ensemble.
-    await unload_all_loaded(http, client.base_url)
+    await _unload_all(client, http)
 
     preload_order: list[tuple[str, bool]] = []
     seen_models: set[str] = set()
@@ -1430,16 +1629,12 @@ async def evaluate_ensemble(
         )
 
     required_set = {talker, coordinator, subagent}
-    resident, missing, vram_gb = await verify_models_resident(
-        http, client.base_url, required_set, offline=client.offline
-    )
+    resident, missing, vram_gb = await _verify_resident(client, http, required_set)
     if not resident and missing:
         for m, th in preload_order:
             if m in missing:
                 cold_load_ms += await client.warmup(http, m, think=th, keep_alive="15m")
-        resident, missing, vram_gb = await verify_models_resident(
-            http, client.base_url, required_set, offline=client.offline
-        )
+        resident, missing, vram_gb = await _verify_resident(client, http, required_set)
 
     peak_vram = vram_gb
 
@@ -1522,16 +1717,12 @@ async def evaluate_ensemble(
 
     for _rep in range(n_repeats):
         # Ensure models are resident before starting this repeat's timed tasks.
-        res_ok, rep_missing, rep_vram = await verify_models_resident(
-            http, client.base_url, required_set, offline=client.offline
-        )
+        res_ok, rep_missing, rep_vram = await _verify_resident(client, http, required_set)
         if not res_ok and rep_missing:
             for m, th in preload_order:
                 if m in rep_missing:
                     cold_load_ms += await client.warmup(http, m, think=th, keep_alive="15m")
-            res_ok, _, rep_vram = await verify_models_resident(
-                http, client.base_url, required_set, offline=client.offline
-            )
+            res_ok, _, rep_vram = await _verify_resident(client, http, required_set)
         resident = resident and res_ok
         peak_vram = max(peak_vram, rep_vram)
 
@@ -1641,7 +1832,7 @@ async def evaluate_ensemble(
                     )
                     if float(v or 0.0) > 0
                 ]
-                peak_vram = max(peak_vram, await get_loaded_vram_gb(http, client.base_url))
+                peak_vram = max(peak_vram, await _loaded_vram_gb(client, http))
 
                 call_names = [c[0] for c in sub_calls]
                 combined_txt = f"{final['text']}\n{sub_txt}"
@@ -1706,7 +1897,7 @@ async def evaluate_ensemble(
         if rep_agg_hw.ram_peak_mb is not None:
             rep_peak_ram_mb.append(rep_agg_hw.ram_peak_mb)
 
-    await unload_all_loaded(http, client.base_url)
+    await _unload_all(client, http)
 
     agg_hw = aggregate_hw_summaries(all_hw_windows)
     ram_total_gib = (agg_hw.ram_total_mb / 1024.0) if agg_hw.ram_total_mb else 122.8
@@ -1947,6 +2138,20 @@ def format_leaderboard_md(
     return "\n".join(lines) + "\n"
 
 
+def _require_trt_roles(stage: str, models: list[str] | None, ensembles: list[str] | None) -> None:
+    """Fail fast when a trt run would send non-trt model names to the daemon."""
+    names: set[str] = set(models or ())
+    if stage in ("2", "all"):
+        for eid in ensembles or ENSEMBLE_SPECS:
+            spec = ENSEMBLE_SPECS.get(eid)
+            if spec is None:
+                raise ValueError(f"Unknown ensemble id {eid!r}")
+            names.update((spec["talker"], spec["coordinator"], spec["subagent"]))
+    bad = sorted(names - TRT_ROLES)
+    if bad:
+        raise ValueError(f"--backend trt serves only the roles main, vlm and router; got {', '.join(bad)}")
+
+
 async def run_evaluation(
     *,
     offline: bool = False,
@@ -1958,12 +2163,20 @@ async def run_evaluation(
     runtime_reserve_gib: float = STT_TTS_MAP_RESERVE_GIB,
     min_headroom_gib: float = MIN_HEADROOM_GIB,
     out_dir: Path | None = None,
+    backend: str = "ollama",
 ) -> dict[str, Any]:
     cfg = Settings.load()
     base_url = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else "http://127.0.0.1:11434"
-    client = OllamaNativeClient(base_url, offline=offline)
+    client: OllamaNativeClient | TrtEvalClient
+    if backend == "trt":
+        client = TrtEvalClient(cfg.trt_daemon_sock(), offline=offline)
+        if stage == "all" and not ensembles:
+            stage = "1"
+        _require_trt_roles(stage, models, ensembles)
+    else:
+        client = OllamaNativeClient(base_url, offline=offline)
     hw_sampler = ThorHardwareSampler(interval_ms=100, offline=offline)
-    target_models = list(models or STAGE1_DEFAULT_MODELS)
+    target_models = list(models or (TRT_DEFAULT_MODELS if backend == "trt" else STAGE1_DEFAULT_MODELS))
     target_ensembles = list(ensembles or ENSEMBLE_SPECS.keys())
     tool_cases = load_stratified_tool_cases(tool_sample)
 
@@ -1976,7 +2189,7 @@ async def run_evaluation(
         dest.mkdir(parents=True, exist_ok=True)
 
         if not offline:
-            await unload_all_loaded(http, base_url)
+            await _unload_all(client, http)
         idle_baseline_w = hw_sampler.measure_idle_baseline(duration_s=1.0)
 
         def _flush() -> tuple[dict[str, Any], str]:
@@ -2019,7 +2232,7 @@ async def run_evaluation(
                     rep = Stage1ModelReport(m, None, 0.0, 0.0, 0.0, 0.0, 0, 8, repeats=max(1, repeats), error=f"{type(exc).__name__}: {exc}")
                 stage1_reports.append(rep)
                 _flush()
-            await unload_all_loaded(http, base_url)
+            await _unload_all(client, http)
 
         if stage in ("2", "all"):
             for eid in target_ensembles:
@@ -2047,7 +2260,7 @@ async def run_evaluation(
                     )
                 stage2_reports.append(rep2)
                 _flush()
-            await unload_all_loaded(http, base_url)
+            await _unload_all(client, http)
 
     payload, md = _flush()
     return {"payload": payload, "markdown": md, "out_dir": str(dest)}
@@ -2064,6 +2277,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--runtime-reserve-gib", type=float, default=STT_TTS_MAP_RESERVE_GIB)
     ap.add_argument("--min-headroom-gib", type=float, default=MIN_HEADROOM_GIB)
     ap.add_argument("--out-dir", type=Path, default=ROOT / "benchmarks" / "ensemble")
+    ap.add_argument("--backend", choices=("ollama", "trt"), default="ollama")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -2077,6 +2291,7 @@ def main(argv: list[str] | None = None) -> int:
         runtime_reserve_gib=args.runtime_reserve_gib,
         min_headroom_gib=args.min_headroom_gib,
         out_dir=args.out_dir,
+        backend=args.backend,
     ))
     if args.json:
         print(json.dumps(res["payload"], indent=2))

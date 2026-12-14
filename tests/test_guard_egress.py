@@ -121,3 +121,20 @@ async def test_online_false_on_redirect():
 
     async with _client(boom) as c:
         assert await online(c) is False
+
+
+@aio
+async def test_trt_socket_host_passes_enforce_without_warning(tmp_path, caplog):
+    from cabin.trt_broker.openai_transport import trt_async_http_client, trt_http_client
+
+    assert host_allowed("nova-trt") and not egress.is_loopback_host("nova-trt")
+    install_egress(None, "enforce")
+    sock = str(tmp_path / "absent.sock")
+    body = {"model": "main", "messages": [{"role": "user", "content": "hi"}]}
+    with caplog.at_level(logging.WARNING, logger=egress.log.name):
+        async with trt_async_http_client(sock) as http:
+            r = await http.post("http://nova-trt/v1/chat/completions", json=body)
+        with trt_http_client(sock) as http:
+            r_sync = http.post("http://nova-trt/v1/chat/completions", json=body)
+    assert r.status_code == 503 and r_sync.status_code == 503      # daemon absent, not blocked by egress
+    assert not [m for m in caplog.messages if "egress" in m]

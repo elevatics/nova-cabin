@@ -19,6 +19,8 @@ from PIL import Image
 from ..guard import is_local_url
 from ..guard.pii import Redactor
 from ..think_filter import strip_think_tags
+from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
+from ..trt_broker.openai_transport import trt_async_http_client
 from . import hailo_models
 
 log = logging.getLogger("vision.vlm")
@@ -364,11 +366,86 @@ class OllamaVlm:
         return clean
 
 
+class TrtVlm:
+    """Cabin scene questions answered by the ``vlm`` engine of the local TensorRT Edge-LLM daemon."""
+
+    def __init__(
+        self,
+        *,
+        sock_path: str,
+        model: str = "vlm",
+        bus=None,
+        speed_kmh: Callable[[], float] | None = None,
+        redactor: Redactor | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        gen_timeout_s: float = 30.0,
+    ) -> None:
+        self._sock_path = sock_path
+        self._model = (model or "vlm").strip()
+        self._bus = bus
+        self._speed_kmh = speed_kmh or (lambda: 0.0)
+        self._redactor = redactor or Redactor()
+        self._max_tokens = int(max_tokens)
+        self._gen_timeout_s = float(gen_timeout_s)
+        self._http: httpx.AsyncClient | None = None
+        self._closed = False
+        self._loaded = False
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = trt_async_http_client(self._sock_path, lane="omni_interactive", timeout=self._gen_timeout_s)
+        return self._http
+
+    async def unload(self) -> None:
+        self._loaded = False
+
+    async def close(self) -> None:
+        self._closed = True
+        self._loaded = False
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    async def ask(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> str:
+        """Answer a scene question for ``frame`` on the daemon's interactive lane and publish ``vlm.answer``."""
+        qid, question = resolve_prompt(question_id, free_text=free_text, speed_kmh=float(self._speed_kmh()))
+        if self._closed:
+            raise RuntimeError("VLM is closed")
+        img_b64 = encode_frame_jpeg_b64(frame)
+        body = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": [
+                    {"type": "text", "text": question},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                ]},
+            ],
+            "stream": False,
+            "max_tokens": self._max_tokens,
+            "temperature": 0.0,
+        }
+        r = await self._client().post(f"{TRT_BASE_URL}/chat/completions", json=body, timeout=self._gen_timeout_s)
+        r.raise_for_status()
+        self._loaded = True
+        raw = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        clean = sanitize_answer(raw, self._redactor, redact=False)       # on-device socket
+        if self._bus is not None:
+            self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
+        return clean
+
+
 def make_vlm(cfg, *, bus=None, speed_kmh: Callable[[], float] | None = None, idle_s: float = DEFAULT_IDLE_S):
-    """Select ``OllamaVlm`` when configured/on Thor, else ``HailoVlm``."""
+    """Select ``TrtVlm`` for the TensorRT Edge-LLM daemon, ``OllamaVlm`` when configured/on Thor, else ``HailoVlm``."""
     backend = (os.environ.get("VLM_BACKEND") or cfg.get("VLM_BACKEND", "auto") or "auto").strip().lower()
     ollama_vlm = (os.environ.get("OLLAMA_VLM_MODEL") or cfg.get("OLLAMA_VLM_MODEL", "")).strip()
     provider = (os.environ.get("LLM_PROVIDER") or cfg.get("LLM_PROVIDER", "")).strip().lower()
+    if backend == "trt_edgellm" or (backend == "auto" and provider == "trt_edgellm"):
+        return TrtVlm(sock_path=cfg.trt_daemon_sock(), bus=bus, speed_kmh=speed_kmh)
     if backend == "ollama" or (backend == "auto" and (ollama_vlm or provider == "ollama")):
         base_url = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else (
             os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"

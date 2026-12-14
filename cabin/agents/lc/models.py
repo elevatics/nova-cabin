@@ -102,6 +102,41 @@ def redacting(cls):
     return Redacting
 
 
+_TRT_LANES = {"research": "bg_bot", "subagent": "bg_bot", "worker": "bg_bot", "vision": "omni_interactive"}
+_TRT_ROLE_MODELS = {"vision": "vlm", "decision": "router"}
+
+
+def lane_for_role(role: str) -> str:
+    """The scheduler lane a role's requests run on."""
+    return _TRT_LANES.get(role, "voice_rt")
+
+
+def trt_model_for_role(cfg: Settings, role: str) -> str:
+    """The daemon engine that serves ``role``."""
+    return _TRT_ROLE_MODELS.get(role) or cfg.get("TRT_MODEL") or "main"
+
+
+def _trt_temperature(conf: dict) -> float:
+    """Greedy unless ``LLM_TEMPERATURE`` is set, so requests share decode steps with greedy voice turns."""
+    return float(conf["temperature"]) if conf.get("temperature") else 0.0
+
+
+def _trt_chat_model(cfg: Settings, conf: dict, role: Role):
+    from langchain_openai import ChatOpenAI
+
+    from ...trt_broker.openai_transport import (
+        BASE_URL,
+        shared_trt_async_http_client,
+        shared_trt_http_client,
+    )
+
+    lane = lane_for_role(role)
+    return ChatOpenAI(base_url=BASE_URL, api_key="local", model=trt_model_for_role(cfg, role),
+                      http_client=shared_trt_http_client(conf["socket"], lane),
+                      http_async_client=shared_trt_async_http_client(conf["socket"], lane),
+                      temperature=_trt_temperature(conf), timeout=30, max_retries=0)
+
+
 _DEEP_ROLES = frozenset({"coordinator", "subagent", "research"})
 _OLLAMA_DEEP_ROLES = frozenset({"coordinator", "research", "writer", "verifier", "planner"})
 # Empirical Thor E4 ensemble defaults (eval_thor_ensemble.py):
@@ -221,6 +256,8 @@ def chat_model(cfg: Settings, role: Role):
         effort = "" if str(effort).strip().lower() in ("off", "") else effort
     else:
         effort = cfg.get("RESEARCH_REASONING_EFFORT") or conf.get("reasoning_effort") or None
+    if conf.get("provider") == "trt_edgellm":
+        return _trt_chat_model(cfg, conf, role)
     sort_mode = (cfg.get("OPENROUTER_PROVIDER_SORT", "latency") or "").strip().lower()
     if conf.get("provider") == "openrouter":
         try:

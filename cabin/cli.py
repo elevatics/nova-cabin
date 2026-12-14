@@ -599,6 +599,11 @@ def main(argv: list[str] | None = None) -> int:
     kb_sch.add_argument("--limit", type=int, default=5)
     kb_sch.add_argument("--db", type=Path, default=None, help="optional SQLite knowledge DB path")
 
+    from .trt_broker.daemon import add_arguments as add_trt_arguments
+
+    tp = sub.add_parser("trt-daemon", help="run the engine daemon (TensorRT Edge-LLM) on the Unix socket")
+    add_trt_arguments(tp)
+
     args, rest = ap.parse_known_args(argv)
 
     if args.cmd == "run":
@@ -640,6 +645,10 @@ def main(argv: list[str] | None = None) -> int:
             check_only=args.check,
             telemetry=tel,
         )
+    if args.cmd == "trt-daemon":
+        from .trt_broker.daemon import main_from_args
+
+        return main_from_args(args, config.Settings.load(args.env if args.env.is_file() else None))
     if args.cmd == "kb":
         from .agents.lc.models import embeddings_model
         from .memory.knowledge import KnowledgeLibrary

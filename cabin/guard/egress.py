@@ -67,13 +67,18 @@ def is_local_url(url: str | None) -> bool:
 
 
 def bypass_pii_for_endpoint(provider: str | None, base_url: str | None) -> bool:
-    """Bypass cloud PII redaction only for local loopback Ollama endpoints."""
-    return (provider or "").strip().lower() == "ollama" and is_local_url(base_url)
+    """Bypass cloud PII redaction for local loopback Ollama endpoints and the on-device TRT daemon socket."""
+    name = (provider or "").strip().lower()
+    return name == "trt_edgellm" or (name == "ollama" and is_local_url(base_url))
+
+
+# Virtual host of the on-device TRT daemon: requests to it go over a local Unix socket, never the network.
+TRT_SOCKET_HOST = "nova-trt"
 
 
 def host_allowed(host: str) -> bool:
     clean = (host or "").lower().strip(".")
-    if is_loopback_host(clean):
+    if is_loopback_host(clean) or clean == TRT_SOCKET_HOST:
         return True
     return any(clean == s or clean.endswith("." + s) for s in (*EGRESS_ALLOW, *_state["extra"]))
 

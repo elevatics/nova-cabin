@@ -35,7 +35,10 @@ ENV_KEYS = ("AIC_SDK_LICENSE", "AIC_MODEL_DIR", "AIC_VAD_MODEL", "AIC_ENHANCE_MO
             "PHONON_VOICE", "KOKORO_MODEL", "KOKORO_VOICES", "AIC_SHORT_NOISE_GUARD_S",
             "OLLAMA_ROUTER_MODEL", "OLLAMA_FIREWALL_MODEL", "DSPY_ROUTER_ENABLED", "DSPY_FIREWALL_ENABLED",
             "PERIPHERAL_MODE", "PERIPHERAL_URL", "PERIPHERAL_AUDIO", "PERIPHERAL_HOST", "PERIPHERAL_PORT",
-            "PERIPHERAL_TLS_CERT", "PERIPHERAL_TLS_KEY", "PERIPHERAL_TLS_CA")
+            "PERIPHERAL_TLS_CERT", "PERIPHERAL_TLS_KEY", "PERIPHERAL_TLS_CA",
+            "TRT_DAEMON_SOCK", "TRT_EDGE_CACHE", "TRT_MODEL", "TRT_ROLES", "TRT_MAIN_MODEL", "TRT_MAIN_DRAFT",
+            "TRT_MAIN_BATCH", "TRT_MAIN_DRAFT_TOP_K", "TRT_MAIN_VERIFY_TOKENS", "TRT_MAIN_PREEMPTION",
+            "TRT_VLM_MODEL", "TRT_ROUTER_MODEL", "TRT_THERMAL_LIMIT_C", "TRT_CACHE_MAX_GB")
 
 PROVIDERS = {
     #            base_url                                                key env              model env
@@ -46,11 +49,13 @@ PROVIDERS = {
     "anthropic":  ("https://api.anthropic.com/v1",                      "ANTHROPIC_API_KEY",  "ANTHROPIC_MODEL"),
     "groq":       ("https://api.groq.com/openai/v1",                    "GROQ_API_KEY",       "GROQ_MODEL"),
     "ollama":     ("http://127.0.0.1:11434/v1",                         "OLLAMA_API_KEY",     "OLLAMA_MODEL"),
+    "trt_edgellm": ("http://nova-trt/v1",                               "TRT_API_KEY",        "TRT_MODEL"),
 }
 DEFAULT_FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
 DEFAULT_OLLAMA_MODEL = "qwen4:latest"
 PROVIDER_LABEL = {"openrouter": "OpenRouter", "openai": "OpenAI", "gemini": "Gemini",
-                  "xai": "Grok", "anthropic": "Claude", "groq": "Groq", "ollama": "Ollama"}
+                  "xai": "Grok", "anthropic": "Claude", "groq": "Groq", "ollama": "Ollama",
+                  "trt_edgellm": "TensorRT Edge-LLM"}
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
@@ -153,6 +158,20 @@ class Settings:
             return True
         return raw
 
+    # ── TensorRT Edge-LLM daemon ──
+    def trt_daemon_sock(self) -> str:
+        """Unix socket of the TRT daemon: ``TRT_DAEMON_SOCK``, else ``$XDG_RUNTIME_DIR``, else ``/run/user/<uid>``."""
+        explicit = self.get("TRT_DAEMON_SOCK")
+        if explicit:
+            return os.path.expanduser(explicit)
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        return str(Path(runtime) / "nova-trt.sock")
+
+    def trt_cache_dir(self) -> str:
+        """Engine and model cache for the TRT daemon: ``TRT_EDGE_CACHE``, else ``<models_dir>/trt-edgellm``."""
+        explicit = self.get("TRT_EDGE_CACHE")
+        return os.path.expanduser(explicit) if explicit else str(models_dir() / "trt-edgellm")
+
     # ── LLM ──
     def llm(self) -> dict | None:
         pref = self.get("LLM_PROVIDER", "openrouter").lower()
@@ -161,6 +180,15 @@ class Settings:
             if p not in PROVIDERS:
                 continue
             base, key_env, model_env = PROVIDERS[p]
+            if p == "trt_edgellm":
+                if pref != "trt_edgellm":
+                    continue
+                model = self.get("LLM_MODEL") or self.get(model_env) or "main"
+                return {"provider": p, "label": PROVIDER_LABEL[p], "base_url": base,
+                        "api_key": "local", "model": model, "socket": self.trt_daemon_sock(),
+                        "temperature": self.get("LLM_TEMPERATURE") or "0",
+                        "reasoning_effort": self.get("LLM_REASONING_EFFORT"),
+                        "fallbacks": []}
             if p == "ollama":
                 explicit = (pref == "ollama" or self.get("OLLAMA_MODEL")
                             or self.get("OLLAMA_BASE_URL") or self.get("OLLAMA_API_KEY"))
