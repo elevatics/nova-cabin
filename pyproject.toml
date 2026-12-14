@@ -60,9 +60,10 @@ allow-direct-references = true
 packages = ["cabin"]
 
 [tool.uv]
-# Build each host's venv from its system Python: native SDKs (JetPack's CUDA/TensorRT bindings,
-# the F455's rsid_py) are compiled against it. uv falls back to a managed Python when the system one
-# is outside requires-python.
+# Prefer the host's system Python for new venvs (Thor's JetPack bindings are built for it); uv falls back
+# to a managed Python when the system one is outside requires-python. An explicit --python (setup.sh
+# asks for 3.12) still wins. The F455's rsid_py must match the venv's Python: setup.sh builds it with
+# the venv's interpreter, and /api/faceid/status names a mismatch.
 python-preference = "system"
 environments = [
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
