@@ -71,3 +71,21 @@ def test_kind_and_ids_filters():
     res = asyncio.run(ev.evaluate(sim=True, only=["s05", "c01"]))
     assert [r["id"] for r in res["rows"]] == ["s05", "c01"]
     assert {"raw_accuracy", "accuracy"} <= set(res)
+
+
+def test_sim_settings_ignore_remote_endpoints_from_env(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text(
+        "PERIPHERAL_MODE=remote\nPERIPHERAL_URL=https://203.0.113.9:8770\nPERIPHERAL_AUDIO=remote\n"
+        "LLM_PROVIDER=ollama\nOLLAMA_BASE_URL=http://203.0.113.10:11434/v1\nTRT_DAEMON_SOCK=/nowhere.sock\n"
+        "CUDA_STT_URL=http://203.0.113.11:9000\nLLM_MODEL=big\n")
+    monkeypatch.setattr(ev, "ROOT", tmp_path)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://203.0.113.12:11434/v1")
+    monkeypatch.setenv("PERIPHERAL_URL", "https://203.0.113.13:8770")
+    cfg = ev.make_settings(sim=True)
+    assert cfg.get("PERIPHERAL_MODE", "local") == "local" and cfg.get("PERIPHERAL_URL") == ""
+    assert cfg.get("PERIPHERAL_AUDIO") == ""
+    for key in ("OLLAMA_BASE_URL", "LLM_PROVIDER", "LLM_MODEL", "TRT_DAEMON_SOCK", "CUDA_STT_URL"):
+        assert cfg.get(key) == "", key
+    assert cfg.get("SIMULATION") == "true"
+    online = ev.make_settings(sim=False)
+    assert online.get("OLLAMA_BASE_URL") and online.get("PERIPHERAL_MODE") == "remote"

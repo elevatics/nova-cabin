@@ -156,8 +156,17 @@ def _scratch() -> str:
     return str(d)
 
 
+_REMOTE_PREFIXES = ("PERIPHERAL_", "OLLAMA_", "LLM_", "TRT_", "VLM_")
+_REMOTE_SUFFIXES = ("_URL", "_BASE_URL", "_ENDPOINT")
+
+
 def make_settings(sim: bool) -> Settings:
     cfg = Settings.load(ROOT / ".env")
+    if sim:
+        # Simulation must not reach the peripheral daemon or any model endpoint named in the environment.
+        cfg.raw = {k: v for k, v in cfg.raw.items()
+                   if not k.startswith(_REMOTE_PREFIXES) and not k.endswith(_REMOTE_SUFFIXES)}
+        cfg.raw["PERIPHERAL_MODE"] = "local"
     cfg.raw["UNITS"] = "metric"
     cfg.raw["SIMULATION"] = "true" if sim else "false"
     cfg.raw["SIM_VOICE"] = "silent"
