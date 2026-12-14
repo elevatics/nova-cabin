@@ -25,7 +25,7 @@ from typing import Any
 
 from ..config import Settings
 from ..server import auth
-from ..server.app import is_loopback
+from ..server.auth import is_loopback
 
 log = logging.getLogger("peripherals.daemon")
 
@@ -222,6 +222,8 @@ class LocalPeripheralProvider:
         self._cap_last_used = 0.0
         self._cap_last_frame_mono = 0.0
         self._cap_frames_served = 0
+        self._faceid_calls = 0
+        self._faceid_last_ms: float | None = None
         self._cap_pinned = False
         self._faceid_last_probe_at: float | None = None
 
@@ -525,7 +527,32 @@ class LocalPeripheralProvider:
             return None
         return bytes(frame) if frame else None
 
+    def counters(self) -> dict[str, Any]:
+        """Cheap in-memory counters for the hardware stream; touches no device."""
+        now = time.monotonic()
+        gps = self._fresh_gps_snapshot()
+        tpv_mono = float(gps.get("tpv_mono") or 0.0)
+        return {
+            "camera_frames": self._cap_frames_served,
+            "camera_frame_age_s": (
+                round(max(0.0, now - self._cap_last_frame_mono), 2) if self._cap_last_frame_mono > 0 else None
+            ),
+            "gps_fix_ok": bool(gps["fix_ok"]),
+            "gps_fix_age_s": round(max(0.0, now - tpv_mono), 2) if tpv_mono > 0 else None,
+            "gps_sats": gps.get("satellites"),
+            "faceid_calls": self._faceid_calls,
+            "faceid_last_ms": self._faceid_last_ms,
+        }
+
     def faceid_authenticate(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            return self._faceid_authenticate(timeout_s)
+        finally:
+            self._faceid_last_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            self._faceid_calls += 1
+
+    def _faceid_authenticate(self, timeout_s: float) -> dict[str, Any]:
         hits = self._f455_devices()
         problem = self._f455_sdk_probe() if hits else ""
         if problem:
@@ -803,6 +830,7 @@ def run_daemon(
     key: str | None = None,
     audio_enabled: bool = True,
     check_only: bool = False,
+    telemetry: Any = None,
 ) -> int:
     """Validate security config and run the peripheral bridge daemon via Uvicorn."""
     cfg = settings or Settings.load()
@@ -826,8 +854,17 @@ def run_daemon(
     ssl_kw: dict[str, Any] = {}
     if cert_path and key_path:
         ssl_kw = {"ssl_certfile": cert_path, "ssl_keyfile": key_path}
+    sampler = None
+    interval = cfg.num("PI_HW_SAMPLE_S", 1.0)
+    if telemetry is not None and telemetry.enabled and interval > 0:
+        from .health import HostSampler
+
+        sampler = HostSampler(interval, write=lambda r: telemetry.hw(**r), provider=provider)
+        sampler.start()
     try:
         uvicorn.run(app, host=bind_host, port=bind_port, access_log=False, log_level="info", **ssl_kw)
     finally:
+        if sampler is not None:
+            sampler.stop()
         provider.close()
     return 0

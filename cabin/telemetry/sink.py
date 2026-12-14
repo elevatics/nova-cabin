@@ -13,7 +13,7 @@ from typing import Any
 
 from .redact import redact, scrub_text
 
-STREAMS = ("app", "conversation", "tools", "perf")
+STREAMS = ("app", "conversation", "tools", "perf", "hw")
 
 _SCHEMA = (
     ("create table if not exists turns (id integer primary key, ts real, turn_id text, speech_end real, "

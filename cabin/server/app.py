@@ -12,12 +12,12 @@ certificate and key. Access logs are off: URLs and bodies never reach a log.
 """
 
 import asyncio
-import ipaddress
 import logging
 from pathlib import Path
 
 from ..config import Settings
 from . import auth
+from .auth import is_loopback  # noqa: F401
 from .session import SessionManager, SessionRefused
 
 log = logging.getLogger("server.app")
@@ -37,15 +37,6 @@ PAGE_HEADERS = {
 
 def session_enabled(settings: Settings) -> bool:
     return settings.flag("SESSION_SERVER_ENABLED", False)
-
-
-def is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def config_problem(settings: Settings) -> str:

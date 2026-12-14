@@ -176,3 +176,11 @@ def test_oauth_auth_url_includes_optional_hd():
     assert parse_qs(urlsplit(url_with).query)["hd"] == ["example.org"]
     url_without = oauth.auth_url("cid", "http://127.0.0.1:8765/oauth/callback", pkce)
     assert "hd" not in parse_qs(urlsplit(url_without).query)
+
+
+def test_uvicorn_info_on_stderr_is_not_an_error():
+    from cabin.cli import _is_error_record
+
+    assert not _is_error_record("app", {"kind": "stderr", "msg": "INFO:     Application startup complete."})
+    assert _is_error_record("app", {"kind": "stderr", "msg": "ERROR:    Exception in ASGI application"})
+    assert _is_error_record("app", {"kind": "stderr", "msg": "Unhandled traceback line"})

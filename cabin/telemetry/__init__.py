@@ -148,6 +148,9 @@ class Telemetry:
     def perf(self, **fields: Any) -> None:
         self._put("perf", {"kind": "sample", "ts": time.time(), **fields})
 
+    def hw(self, **fields: Any) -> None:
+        self._put("hw", {"kind": "hw", "ts": time.time(), **fields})
+
     def span(self, name: str) -> Span:
         return Span(name, emit=lambda rec: self._put("perf", {"ts": time.time(), **rec}))
 

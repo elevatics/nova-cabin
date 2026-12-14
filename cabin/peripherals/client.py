@@ -12,7 +12,7 @@ import httpx
 
 from ..config import Settings
 from ..server import auth
-from ..server.app import is_loopback
+from ..server.auth import is_loopback
 
 log = logging.getLogger("peripherals.client")
 

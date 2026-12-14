@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -20,6 +21,15 @@ MIN_SECRET_CHARS = 32
 MAX_TTL_S = 3600.0
 DEFAULT_TTL_S = 300.0
 CLOCK_SKEW_S = 5.0
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class AuthError(Exception):

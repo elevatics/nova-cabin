@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,19 @@ class HwSample:
     oc_events: dict[str, int] = field(default_factory=dict)
     hwmon_alarms: list[str] = field(default_factory=list)
     source: str = ""
+
+
+def hw_record(s: HwSample) -> dict[str, Any]:
+    """Telemetry fields for a sample: no timestamp or source, None values dropped."""
+    out: dict[str, Any] = {}
+    for f in fields(s):
+        if f.name in ("ts_s", "source"):
+            continue
+        value = getattr(s, f.name)
+        if value is not None:
+            out[f.name] = value
+    out["src"] = "thor"
+    return out
 
 
 @dataclass(slots=True)
@@ -531,8 +544,10 @@ class ThorHardwareSampler:
         interval_ms: int = 100,
         offline: bool = False,
         throttle_tj_c: float = 85.0,
+        keep_history: bool = True,
     ) -> None:
         self.interval_ms = max(50, interval_ms)
+        self.keep_history = keep_history
         self.offline = offline
         self.throttle_tj_c = throttle_tj_c
 
@@ -719,13 +734,24 @@ class ThorHardwareSampler:
         )
         return sample
 
+    def _record(self, sample: HwSample) -> None:
+        with self._lock:
+            if self.keep_history:
+                self._samples.append(sample)
+            else:
+                self._samples = [sample]
+
+    def latest(self) -> HwSample | None:
+        """Return the newest recorded sample, or None before the first tick."""
+        with self._lock:
+            return self._samples[-1] if self._samples else None
+
     def _ticker_loop(self) -> None:
         step_s = self.interval_ms / 1000.0
         next_t = time.monotonic()
         while not self._stop_event.is_set():
             snap = self._collect_snapshot(time.monotonic())
-            with self._lock:
-                self._samples.append(snap)
+            self._record(snap)
             next_t += step_s
             wait_s = next_t - time.monotonic()
             if wait_s > 0:

@@ -7,6 +7,7 @@ Subcommands:
     nova status                           Show single-source paths, vault & log summary
     nova vault <cmd> [args...]            Manage encrypted secrets (.env.vault)
     nova logs [-n N] [--errors] [-f]      Inspect logs or export redacted debug bundle (--export)
+    nova pi <cmd> [args...]               Set up, check and manage the Pi peripheral host
 """
 from __future__ import annotations
 
@@ -23,10 +24,13 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import config, vault
 from .telemetry.redact import add_secret, scrub_text
+
+if TYPE_CHECKING:
+    from .pihost.export import PiBundle
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,7 +75,8 @@ _NON_SECRET_TOGGLES = (
     "LOG_LEVEL",
 )
 
-_STREAMS = ("app", "conversation", "tools", "perf")
+_STREAMS = ("app", "conversation", "tools", "perf", "hw")
+_TEXT_SUFFIXES = (".txt", ".json", ".jsonl", ".log")
 _PERF_FIELDS = ("ttfa_ms", "stt_ms", "first_token_ms", "tools_ms", "tts_first_ms", "total_ms")
 
 
@@ -103,6 +108,30 @@ def _parse_since(spec: str | None) -> float | None:
         raise ValueError(f"invalid --since duration {spec!r} (expected e.g. 30m, 2h, 7d)")
     seconds = float(m.group(1)) * _DURATION_MULT[m.group(2).lower()]
     return time.time() - seconds
+
+
+def filter_records(lines: list[str], *, since_ts: float | None, day: str | None,
+                   last: int | None) -> list[str]:
+    """Keep records newer than `since_ts` and on local calendar `day` (YYYY-MM-DD), then the newest `last`."""
+    day_start = day_end = None
+    if day:
+        tm = time.strptime(day, "%Y-%m-%d")
+        day_start = time.mktime(tm)
+        day_end = time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+    kept: list[str] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        ts = _parse_record(raw).get("ts")
+        numeric = isinstance(ts, (int, float))
+        if since_ts is not None and numeric and ts < since_ts:
+            continue
+        if day_start is not None and not (numeric and day_start <= ts < day_end):
+            continue
+        kept.append(raw)
+    if last is not None:
+        kept = kept[-last:] if last > 0 else []
+    return kept
 
 
 def _load_doctor():
@@ -140,7 +169,8 @@ def _is_error_record(stream: str, rec: dict[str, Any]) -> bool:
     if rec.get("exc") or rec.get("error"):
         return True
     if rec.get("kind") == "stderr":
-        return True
+        # uvicorn writes its INFO lines to stderr; those are not errors
+        return not re.match(r"\s*(INFO|DEBUG):", str(rec.get("msg") or ""))
     if stream == "tools" and rec.get("kind") == "event":
         summary = rec.get("summary")
         if isinstance(summary, dict) and summary.get("error"):
@@ -278,6 +308,9 @@ def export_debug_bundle(
     env_file: Path | None = None,
     since_ts: float | None = None,
     run_doctor: bool = True,
+    day: str | None = None,
+    last: int | None = None,
+    pi_bundle: PiBundle | None = None,
 ) -> tuple[Path, int]:
     """Create a redacted diagnostic zip bundle containing logs, errors, doctor, system, config keys & perf stats."""
     paths = _paths(env_file)
@@ -305,35 +338,35 @@ def export_debug_bundle(
             written += 1
 
         for stream in _STREAMS:
+            entries: list[tuple[str, str]] = []
             for src in _iter_stream_files(paths["logs"], stream):
-                kept_lines: list[str] = []
-                for raw in src.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not raw.strip():
-                        continue
-                    rec = _parse_record(raw)
-                    ts = rec.get("ts")
-                    if since_ts is not None and isinstance(ts, (int, float)) and ts < since_ts:
-                        continue
-                    clean_line = scrub_text(raw)
-                    kept_lines.append(clean_line)
-                    if _is_error_record(stream, rec):
-                        error_lines.append(f"[{stream}] {scrub_text(_format_record(rec))}")
-                    if stream == "perf" and rec.get("kind") == "turn":
-                        for k in _PERF_FIELDS:
-                            v = rec.get(k)
-                            if isinstance(v, (int, float)):
-                                perf_vals[k].append(float(v))
-                    if stream == "tools" and rec.get("kind") == "tool":
-                        name = str(rec.get("name") or "unknown")
-                        tool_counts[name] = tool_counts.get(name, 0) + 1
-                        if rec.get("error"):
-                            tool_errors.append({
-                                "ts": ts,
-                                "name": name,
-                                "error": scrub_text(str(rec["error"])),
-                            })
-                if kept_lines:
-                    put_text(f"logs/{src.name}", "\n".join(kept_lines) + "\n")
+                raws = src.read_text(encoding="utf-8", errors="replace").splitlines()
+                entries += [(src.name, raw) for raw in filter_records(raws, since_ts=since_ts, day=day, last=None)]
+            if last is not None:
+                entries = entries[-last:] if last > 0 else []
+            kept_by_file: dict[str, list[str]] = {}
+            for name, raw in entries:
+                rec = _parse_record(raw)
+                ts = rec.get("ts")
+                kept_by_file.setdefault(name, []).append(scrub_text(raw))
+                if _is_error_record(stream, rec):
+                    error_lines.append(f"[{stream}] {scrub_text(_format_record(rec))}")
+                if stream == "perf" and rec.get("kind") == "turn":
+                    for k in _PERF_FIELDS:
+                        v = rec.get(k)
+                        if isinstance(v, (int, float)):
+                            perf_vals[k].append(float(v))
+                if stream == "tools" and rec.get("kind") == "tool":
+                    name_ = str(rec.get("name") or "unknown")
+                    tool_counts[name_] = tool_counts.get(name_, 0) + 1
+                    if rec.get("error"):
+                        tool_errors.append({
+                            "ts": ts,
+                            "name": name_,
+                            "error": scrub_text(str(rec["error"])),
+                        })
+            for name, kept_lines in kept_by_file.items():
+                put_text(f"logs/{name}", "\n".join(kept_lines) + "\n")
 
         put_text("logs/errors.txt", "\n".join(error_lines) + ("\n" if error_lines else "No errors recorded.\n"))
 
@@ -358,6 +391,16 @@ def export_debug_bundle(
             put_json("diagnostics/doctor.json", doc_json)
             put_text("diagnostics/doctor.txt", doc.render(checks) + "\n")
 
+        if pi_bundle is not None:
+            for arcname, data in pi_bundle.files.items():
+                if arcname.lower().endswith(_TEXT_SUFFIXES):
+                    put_text(arcname, data.decode("utf-8", errors="replace"))
+                else:
+                    zf.writestr(arcname, data)
+                    written += 1
+            if pi_bundle.link:
+                put_json("diagnostics/link.json", pi_bundle.link)
+
         manifest = (
             "Nova Cabin diagnostic bundle (all log lines scrubbed with cabin.telemetry.redact)\n"
             f"Created: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -369,8 +412,38 @@ def export_debug_bundle(
     return out_path, written
 
 
+def _collect_pi_part(args: argparse.Namespace) -> PiBundle | None:
+    if args.no_pi:
+        return None
+    from .pihost import profile as pi_profile
+
+    prof = pi_profile.load()
+    if prof is None:
+        return None
+    import tempfile
+
+    from .pihost.export import collect_pi_bundle
+    from .pihost.remote import Remote
+
+    with tempfile.TemporaryDirectory(prefix="nova-pi-export-") as tmp:
+        return collect_pi_bundle(prof, Remote(prof.ssh_target), since=args.since, day=args.day,
+                                 last=args.last, workdir=Path(tmp), env_file=args.env)
+
+
 def _cmd_logs(args: argparse.Namespace) -> int:
     paths = _paths(args.env)
+    if args.day and args.since:
+        print("logs: --day and --since cannot be combined", file=sys.stderr)
+        return 2
+    if args.day:
+        try:
+            time.strptime(args.day, "%Y-%m-%d")
+        except ValueError:
+            print(f"logs: invalid --day {args.day!r} (expected YYYY-MM-DD)", file=sys.stderr)
+            return 2
+    if args.last is not None and args.last < 1:
+        print("logs: --last must be at least 1", file=sys.stderr)
+        return 2
     try:
         since_ts = _parse_since(args.since)
     except ValueError as e:
@@ -379,8 +452,10 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
     if args.export is not None:
         target = Path(args.export) if args.export else None
+        pi_bundle = _collect_pi_part(args)
         out_path, nfiles = export_debug_bundle(
-            target, env_file=args.env, since_ts=since_ts, run_doctor=not args.no_doctor)
+            target, env_file=args.env, since_ts=since_ts, run_doctor=not args.no_doctor,
+            day=args.day, last=args.last, pi_bundle=pi_bundle)
         size_kb = out_path.stat().st_size / 1024.0
         print(f"Exported debug bundle: {out_path} ({nfiles} files, {size_kb:.1f} KB)")
         return 0
@@ -488,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("setup", help="run setup.sh installer")
     sub.add_parser("doctor", help="run peripheral, model, key and vault health checks")
     sub.add_parser("status", help="show single-source paths, vault & log summary")
+    sub.add_parser("pi", help="set up, check and manage the Pi peripheral host", add_help=False)
     sub.add_parser("vault", help="manage .env.vault secrets (seal, list, check, set, rotate, export-team)")
 
     lp = sub.add_parser("logs", help="view, follow, filter, or export redacted debug logs")
@@ -495,10 +571,13 @@ def main(argv: list[str] | None = None) -> int:
     lp.add_argument("--stream", choices=_STREAMS, default="app", help="telemetry stream (default: app)")
     lp.add_argument("--errors", action="store_true", help="only show warnings, errors, stderr, and failed tools")
     lp.add_argument("--since", help="only include records newer than duration (e.g. 30m, 2h, 7d)")
+    lp.add_argument("--day", metavar="YYYY-MM-DD", help="only include records from this local calendar day")
+    lp.add_argument("--last", type=int, metavar="N", help="keep only the newest N records per stream")
     lp.add_argument("-f", "--follow", action="store_true", help="follow live log output")
     lp.add_argument("--export", nargs="?", const="", default=None, metavar="ZIP",
                     help="export redacted logs + diagnostics into a zip bundle")
     lp.add_argument("--no-doctor", action="store_true", help="skip live doctor probes during --export")
+    lp.add_argument("--no-pi", action="store_true", help="skip the paired Pi's part of --export")
 
     pp = sub.add_parser("peripheral-daemon", help="run secured peripheral bridge (GPS, F455 FaceID RPC, cam, audio)")
     pp.add_argument("--host", default=None, help="bind host (default: PERIPHERAL_HOST or 127.0.0.1)")
@@ -533,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
         return _load_doctor().main(rest)
     if args.cmd == "status":
         return _cmd_status(args)
+    if args.cmd == "pi":
+        from .pihost.cli import main as pi_main
+        return pi_main(rest, env_file=args.env)
     if args.cmd == "vault":
         v_argv = list(rest)
         if "--env" not in v_argv:
@@ -543,6 +625,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "peripheral-daemon":
         from .peripherals.daemon import run_daemon
         cfg = config.Settings.load(args.env if args.env.is_file() else None)
+        tel = None
+        if not args.check:
+            from . import telemetry
+
+            tel = telemetry.install_logging(cfg)
         return run_daemon(
             cfg,
             host=args.host,
@@ -551,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
             key=args.tls_key,
             audio_enabled=not args.no_audio,
             check_only=args.check,
+            telemetry=tel,
         )
     if args.cmd == "kb":
         from .agents.lc.models import embeddings_model

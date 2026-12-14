@@ -1,0 +1,11 @@
+# The Pi peripheral daemon's own dependencies; versions come from uv.lock via `nova pi setup`.
+fastapi
+starlette
+uvicorn
+websockets
+httpx
+numpy
+opencv-python-headless
+cryptography
+psutil
+pyusb
