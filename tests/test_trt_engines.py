@@ -146,6 +146,8 @@ def test_llm_kwargs_main():
 def test_llm_kwargs_spec_methods():
     mtp = EngineSpec("main", "centml/Qwen3.6-27B-NVFP4-W4A4-mlpinf", spec_method="mtp", max_batch_size=4, ifb=True)
     assert llm_kwargs(mtp, "/c")["speculative_config"] == {"method": "mtp"}
+    single = llm_kwargs(EngineSpec("main", "m", spec_method="mtp", max_batch_size=1, ifb=True), "/c")
+    assert single["priority_reserved_slots"] == 0 and single["scheduling_policy"] == "priority"
     assert "speculative_config" not in llm_kwargs(EngineSpec("main", "m", spec_method="dflash"), "/c")
     off = EngineSpec("main", "m", draft_model="d", spec_method="none")
     assert "speculative_config" not in llm_kwargs(off, "/c")

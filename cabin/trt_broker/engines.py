@@ -64,7 +64,9 @@ def llm_kwargs(spec: EngineSpec, cache_dir: str) -> dict[str, Any]:
         kw["context_cache_config"] = {"enabled": True}
     if spec.ifb:
         kw.update(enable_in_flight_batching=True, scheduling_policy="priority",
-                  preemption=spec.preemption, priority_reserved_slots=1)
+                  preemption=spec.preemption,
+                  # Edge-LLM keeps at least one slot open to ordinary requests, so batch 1 reserves none.
+                  priority_reserved_slots=1 if spec.max_batch_size > 1 else 0)
     # dflash needs a separate draft model; mtp drafts with the target's own heads.
     if (spec.spec_method == "dflash" and spec.draft_model) or spec.spec_method == "mtp":
         spec_cfg: dict[str, Any] = {"method": spec.spec_method}
