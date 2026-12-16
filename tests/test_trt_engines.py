@@ -7,7 +7,6 @@ from pathlib import Path
 import pydantic
 import pytest
 from aio_helper import aio
-
 from cabin.config import Settings
 from cabin.trt_broker.engines import (
     EdgeLLMEngine,
@@ -96,6 +95,7 @@ def stub_edgellm(monkeypatch):
         messages: list
         stream: bool = False
         stream_options: dict | None = None
+        chat_template_kwargs: dict | None = None
         priority: int = 0
 
     class OpenAIServingChat:
@@ -343,3 +343,24 @@ def test_engine_cache_cap_defaults_high_and_follows_env(tmp_path, monkeypatch):
         assert spec.cache_max_gb == 150.0
     capped = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_CACHE_MAX_GB="220"))
     assert {llm_kwargs(s, "/c")["engine_cache_max_size_gb"] for s in capped} == {220.0}
+
+
+@aio
+async def test_edge_engine_disables_thinking_by_default_and_honors_overrides(stub_edgellm, tmp_path, monkeypatch):
+    eng = EdgeLLMEngine(EngineSpec("main", "m"), cache_dir="/c")
+    eng.load()
+    [c async for c in eng.stream_chat({"model": "main", "messages": []}, priority=0)]
+    assert stub_edgellm.requests[-1].chat_template_kwargs == {"enable_thinking": False}
+
+    [c async for c in eng.stream_chat(
+        {"model": "main", "messages": [], "chat_template_kwargs": {"enable_thinking": True}},
+        priority=1,
+    )]
+    assert stub_edgellm.requests[-1].chat_template_kwargs == {"enable_thinking": True}
+
+    specs = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_THINK="true"))
+    assert {s.enable_thinking for s in specs} == {True}
+    thinking_eng = EdgeLLMEngine(specs[-1], cache_dir="/c")
+    thinking_eng.load()
+    [c async for c in thinking_eng.stream_chat({"model": "main", "messages": []}, priority=0)]
+    assert stub_edgellm.requests[-1].chat_template_kwargs == {"enable_thinking": True}

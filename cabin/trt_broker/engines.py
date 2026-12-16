@@ -32,6 +32,7 @@ class EngineSpec:
     context_cache: bool = True
     preemption: str = "pause"
     cache_max_gb: float = 150.0
+    enable_thinking: bool = False
 
 
 class Engine(Protocol):
@@ -83,9 +84,12 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
     # Edge-LLM prunes the shared engine cache LRU-first above its cap (50 GiB by default), which would evict
     # the smaller bundles while main builds.
     cap = float(cfg.num("TRT_CACHE_MAX_GB", 150.0))
+    think = cfg.flag("TRT_THINK", False)
     all_specs = {
-        "router": EngineSpec("router", cfg.get("TRT_ROUTER_MODEL", "Qwen/Qwen3.5-0.8B"), cache_max_gb=cap),
-        "vlm": EngineSpec("vlm", cfg.get("TRT_VLM_MODEL", "google/gemma-4-E4B-it"), cache_max_gb=cap),
+        "router": EngineSpec("router", cfg.get("TRT_ROUTER_MODEL", "Qwen/Qwen3.5-0.8B"),
+                             cache_max_gb=cap, enable_thinking=think),
+        "vlm": EngineSpec("vlm", cfg.get("TRT_VLM_MODEL", "google/gemma-4-E4B-it"),
+                          cache_max_gb=cap, enable_thinking=think),
         "main": EngineSpec(
             "main", cfg.get("TRT_MAIN_MODEL", "RadixArk/Qwen4-35B-A3B-NVFP4"),
             draft_model=cfg.get("TRT_MAIN_DRAFT", "RadixArk/Qwen4-35B-A3B-Dflash2"),
@@ -94,6 +98,7 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
             verify_tokens=_optional_int(cfg, "TRT_MAIN_VERIFY_TOKENS"),
             preemption=cfg.get("TRT_MAIN_PREEMPTION", "pause"),
             cache_max_gb=cap,
+            enable_thinking=think,
         ),
     }
     return [all_specs[r] for r in _ROLE_ORDER if r in wanted]
@@ -183,6 +188,7 @@ class EdgeLLMEngine:
             raise ProtocolError("not_ready", f"engine {self.role} is not loaded")
         payload = {k: v for k, v in body.items() if not k.startswith("nova_")}
         payload.update(stream=True, priority=priority, stream_options={"include_usage": True})
+        payload.setdefault("chat_template_kwargs", {"enable_thinking": self.spec.enable_thinking})
         try:
             request = self._request_cls(**payload)
         except ValueError as e:
