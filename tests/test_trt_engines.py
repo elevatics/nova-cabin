@@ -143,6 +143,14 @@ def test_llm_kwargs_main():
                                         "draft_top_k": 4, "verify_tokens": 16}
 
 
+def test_llm_kwargs_spec_methods():
+    mtp = EngineSpec("main", "centml/Qwen3.6-27B-NVFP4-W4A4-mlpinf", spec_method="mtp", max_batch_size=4, ifb=True)
+    assert llm_kwargs(mtp, "/c")["speculative_config"] == {"method": "mtp"}
+    assert "speculative_config" not in llm_kwargs(EngineSpec("main", "m", spec_method="dflash"), "/c")
+    off = EngineSpec("main", "m", draft_model="d", spec_method="none")
+    assert "speculative_config" not in llm_kwargs(off, "/c")
+
+
 def test_llm_kwargs_preemption_none():
     kw = llm_kwargs(EngineSpec("main", "m", max_batch_size=4, ifb=True, preemption="none"), "/c")
     assert kw["preemption"] == "none" and kw["scheduling_policy"] == "priority"
@@ -238,6 +246,9 @@ def test_specs_from_settings_defaults_and_roles(tmp_path, monkeypatch):
     tuned = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_DRAFT_TOP_K="4",
                                               TRT_MAIN_VERIFY_TOKENS="16"))[-1]
     assert tuned.draft_top_k == 4 and tuned.verify_tokens == 16
+    assert specs[-1].spec_method == "dflash"
+    mtp = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_SPEC_METHOD="MTP"))[-1]
+    assert mtp.spec_method == "mtp" and mtp.draft_model == ""
 
 
 @aio

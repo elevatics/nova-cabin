@@ -23,6 +23,7 @@ class EngineSpec:
     role: str
     model: str
     draft_model: str = ""
+    spec_method: str = "dflash"
     max_batch_size: int = 1
     max_input_len: int = 4096
     max_kv_cache_capacity: int = 8192
@@ -64,8 +65,11 @@ def llm_kwargs(spec: EngineSpec, cache_dir: str) -> dict[str, Any]:
     if spec.ifb:
         kw.update(enable_in_flight_batching=True, scheduling_policy="priority",
                   preemption=spec.preemption, priority_reserved_slots=1)
-    if spec.draft_model:
-        spec_cfg: dict[str, Any] = {"method": "dflash", "model": spec.draft_model}
+    # dflash needs a separate draft model; mtp drafts with the target's own heads.
+    if (spec.spec_method == "dflash" and spec.draft_model) or spec.spec_method == "mtp":
+        spec_cfg: dict[str, Any] = {"method": spec.spec_method}
+        if spec.draft_model:
+            spec_cfg["model"] = spec.draft_model
         if spec.draft_top_k is not None:
             spec_cfg["draft_top_k"] = spec.draft_top_k
         if spec.verify_tokens is not None:
@@ -85,6 +89,9 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
     # the smaller bundles while main builds.
     cap = float(cfg.num("TRT_CACHE_MAX_GB", 150.0))
     think = cfg.flag("TRT_THINK", False)
+    method = cfg.get("TRT_MAIN_SPEC_METHOD", "dflash").strip().lower()
+    # An empty setting reads as unset, so the DFlash2 draft default must not leak into mtp or none.
+    draft = cfg.get("TRT_MAIN_DRAFT", "RadixArk/Qwen4-35B-A3B-Dflash2") if method == "dflash" else ""
     all_specs = {
         "router": EngineSpec("router", cfg.get("TRT_ROUTER_MODEL", "Qwen/Qwen3.5-0.8B"),
                              cache_max_gb=cap, enable_thinking=think),
@@ -92,7 +99,8 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
                           cache_max_gb=cap, enable_thinking=think),
         "main": EngineSpec(
             "main", cfg.get("TRT_MAIN_MODEL", "RadixArk/Qwen4-35B-A3B-NVFP4"),
-            draft_model=cfg.get("TRT_MAIN_DRAFT", "RadixArk/Qwen4-35B-A3B-Dflash2"),
+            draft_model=draft,
+            spec_method=method,
             max_batch_size=int(cfg.num("TRT_MAIN_BATCH", 4)), ifb=True,
             draft_top_k=_optional_int(cfg, "TRT_MAIN_DRAFT_TOP_K"),
             verify_tokens=_optional_int(cfg, "TRT_MAIN_VERIFY_TOKENS"),
