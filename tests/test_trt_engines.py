@@ -255,6 +255,24 @@ def test_specs_from_settings_defaults_and_roles(tmp_path, monkeypatch):
     assert mtp.spec_method == "mtp" and mtp.draft_model == ""
 
 
+def test_main_context_lengths_default_and_override(tmp_path, monkeypatch):
+    specs = specs_from_settings(settings_with(tmp_path, monkeypatch))
+    main = specs[-1]
+    assert main.max_input_len == 8192 and main.max_kv_cache_capacity == 12288
+    kw = llm_kwargs(main, "c")
+    assert kw["max_input_len"] == 8192 and kw["max_kv_cache_capacity"] == 12288
+    assert all(s.max_input_len == 4096 and s.max_kv_cache_capacity == 8192 for s in specs[:-1])
+    tuned = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_MAX_INPUT_LEN="6144",
+                                              TRT_MAIN_MAX_KV="10240"))[-1]
+    assert tuned.max_input_len == 6144 and tuned.max_kv_cache_capacity == 10240
+
+
+def test_main_kv_must_exceed_input(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="TRT_MAIN_MAX_KV"):
+        specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_MAX_INPUT_LEN="8192",
+                                          TRT_MAIN_MAX_KV="8192"))
+
+
 def test_dflash_opt_in_keeps_qwen4_draft(tmp_path, monkeypatch):
     main = specs_from_settings(settings_with(
         tmp_path, monkeypatch, TRT_MAIN_SPEC_METHOD="dflash", TRT_MAIN_MODEL="RadixArk/Qwen4-35B-A3B-NVFP4"))[-1]

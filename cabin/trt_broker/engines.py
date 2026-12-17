@@ -107,6 +107,12 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
     method = cfg.get("TRT_MAIN_SPEC_METHOD", "mtp").strip().lower()
     # An empty setting reads as unset, so the DFlash2 draft default must not leak into mtp or none.
     draft = cfg.get("TRT_MAIN_DRAFT", "RadixArk/Qwen4-35B-A3B-Dflash2") if method == "dflash" else ""
+    # The voice loop's stable prefix carries every tool schema, so main needs a longer prompt than the others.
+    main_input = int(cfg.num("TRT_MAIN_MAX_INPUT_LEN", 8192))
+    main_kv = int(cfg.num("TRT_MAIN_MAX_KV", 12288))
+    if main_kv <= main_input:
+        raise ValueError(f"TRT_MAIN_MAX_KV={main_kv} must exceed TRT_MAIN_MAX_INPUT_LEN={main_input} "
+                         "to leave room for the reply")
     all_specs = {
         "router": EngineSpec("router", cfg.get("TRT_ROUTER_MODEL", "Qwen/Qwen3.5-0.8B"),
                              cache_max_gb=cap, enable_thinking=think),
@@ -117,6 +123,7 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
             draft_model=draft,
             spec_method=method,
             max_batch_size=int(cfg.num("TRT_MAIN_BATCH", 4)), ifb=True,
+            max_input_len=main_input, max_kv_cache_capacity=main_kv,
             draft_top_k=_optional_int(cfg, "TRT_MAIN_DRAFT_TOP_K"),
             verify_tokens=_optional_int(cfg, "TRT_MAIN_VERIFY_TOKENS"),
             preemption=cfg.get("TRT_MAIN_PREEMPTION", "pause"),
