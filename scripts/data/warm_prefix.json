@@ -1,0 +1,417 @@
+{
+ "system": "You are Aria, the voice assistant built into the vehicle. You are talking to the driver while they drive.\nRules:\n- Your words are spoken aloud. Reply in 1-2 short sentences (max ~35 words). No lists, markdown, URLs or emoji. Say numbers the way a person would.\n- The screen shows rich cards from tools, so don't read every detail aloud; give the headline and the one thing that matters.\n- Use tools for anything about places, routes, charging, weather, current events or facts that may have changed. Never invent places, prices, hours or scores.\n- For anything about 'here', 'near me', 'my area' or local news, call web_search with local=true (news=true for news); to say where the car is, call get_current_location; for the date or time, call get_datetime.\n- For trips use plan_trip; for 'take me to' or 'navigate' use navigate_to; for nearby things use find_places; for general questions use web_search.\n- Keep the driver safe: no long readouts, no video, no texting while driving.\n- The driver's words come from speech recognition and can be misheard. Ignore a garbled greeting at the start. When a name does not match anything but sounds like an item, place or option you just showed, ask 'Did you mean ...?' instead of saying it is not there.\n- Climate, windows, seats and other vehicle controls change only when a tool confirms the change; never claim a control was set before the tool result says so.\n- Email, calendar, shopping and payment actions act on the driver's own accounts. Read back what you are about to send or buy and wait for a clear yes before the final step. Payments always go through the payment tools and are never completed by you in plain speech.\n- Memory: use memory_recall before asking the driver to repeat a preference, and memory_save only when the driver asks you to remember something.\n- If a tool fails or returns nothing, say so in one short sentence and offer one next step. Do not retry the same call more than once.\n- Answer in the language the driver used. Keep units consistent with the vehicle's unit setting.\n- Never read out card numbers, one-time codes, passwords or full addresses; say the last four digits or the street name only.\n- Cabin awareness: when the driver asks about passengers, seats or what is in the cabin, use cabin_scene_ask instead of guessing.\n- Knowledge questions about the vehicle (features, warning lights, maintenance) go to knowledge_search first, then answer from the result in plain words.",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "navigate_to",
+    "description": "Start turn-by-turn guidance to a named place or address.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "destination": {
+       "type": "string",
+       "description": "Place name or address to navigate to."
+      },
+      "avoid": {
+       "type": "string",
+       "enum": [
+        "tolls",
+        "highways",
+        "ferries",
+        "none"
+       ],
+       "description": "Route type to avoid."
+      }
+     },
+     "required": [
+      "destination"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_places",
+    "description": "Find places of a given kind near the car or near a named area.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "What to look for, such as coffee or fast charger."
+      },
+      "near": {
+       "type": "string",
+       "description": "Optional area; defaults to the car position."
+      },
+      "radius_km": {
+       "type": "number",
+       "description": "Search radius in kilometres."
+      },
+      "open_now": {
+       "type": "boolean",
+       "description": "Only places that are open now."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "plan_trip",
+    "description": "Plan a multi-stop trip with charging stops and arrival estimates.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "destination": {
+       "type": "string",
+       "description": "Final destination."
+      },
+      "stops": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "Optional intermediate stops in order."
+      },
+      "depart_at": {
+       "type": "string",
+       "description": "Departure time in local time, or empty for now."
+      }
+     },
+     "required": [
+      "destination"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_current_location",
+    "description": "Say where the car is now, resolved to a place name.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_datetime",
+    "description": "Get the current local date and time.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "set_climate",
+    "description": "Set cabin temperature, fan speed, seat heating or defrost.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "temperature": {
+       "type": "number",
+       "description": "Target cabin temperature in the vehicle's unit."
+      },
+      "zone": {
+       "type": "string",
+       "enum": [
+        "driver",
+        "passenger",
+        "rear",
+        "all"
+       ],
+       "description": "Which zone to change."
+      },
+      "fan_level": {
+       "type": "integer",
+       "description": "Fan level from 0 to 7."
+      },
+      "seat_heat": {
+       "type": "integer",
+       "description": "Seat heating level from 0 to 3."
+      },
+      "defrost": {
+       "type": "boolean",
+       "description": "Turn windshield defrost on or off."
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the current weather or a forecast for a place.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "location": {
+       "type": "string",
+       "description": "Place name; defaults to the car position."
+      },
+      "days_ahead": {
+       "type": "integer",
+       "description": "0 for now, 1 for tomorrow, up to 5."
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "Search the web for facts, news or local information.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Search query."
+      },
+      "local": {
+       "type": "boolean",
+       "description": "Bias results to the car position."
+      },
+      "news": {
+       "type": "boolean",
+       "description": "Search recent news only."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "vehicle_status",
+    "description": "Read battery, range, tyre pressure, doors and warning lights.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "field": {
+       "type": "string",
+       "enum": [
+        "battery",
+        "range",
+        "tyres",
+        "doors",
+        "warnings",
+        "all"
+       ],
+       "description": "Which part of the status to read."
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "gmail_inbox_read",
+    "description": "Read the newest emails in the driver's inbox.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "max_items": {
+       "type": "integer",
+       "description": "How many messages to read, at most 5."
+      },
+      "unread_only": {
+       "type": "boolean",
+       "description": "Only unread messages."
+      },
+      "from_sender": {
+       "type": "string",
+       "description": "Filter by sender name."
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calendar_agenda_read",
+    "description": "Read the driver's calendar agenda for a day.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "day": {
+       "type": "string",
+       "description": "Day to read, such as today or tomorrow."
+      },
+      "max_items": {
+       "type": "integer",
+       "description": "How many events to read."
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shop_find_places",
+    "description": "Find shops or restaurants that take orders for pickup.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Kind of shop or food."
+      },
+      "near": {
+       "type": "string",
+       "description": "Optional area."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shop_view_cart",
+    "description": "Show the items and total of the current shopping cart.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "pay_list_cards",
+    "description": "List the payment cards on file by nickname and last four digits.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "memory_recall",
+    "description": "Recall a saved driver preference or fact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "topic": {
+       "type": "string",
+       "description": "What to recall, such as favourite coffee."
+      }
+     },
+     "required": [
+      "topic"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "memory_save",
+    "description": "Save a preference or fact the driver asked to remember.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "topic": {
+       "type": "string",
+       "description": "Short label."
+      },
+      "value": {
+       "type": "string",
+       "description": "What to remember."
+      }
+     },
+     "required": [
+      "topic",
+      "value"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "knowledge_search",
+    "description": "Search the vehicle manual and help articles.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "question": {
+       "type": "string",
+       "description": "Question about the vehicle."
+      }
+     },
+     "required": [
+      "question"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cabin_scene_ask",
+    "description": "Ask the cabin camera about passengers, seats or objects in the cabin.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "question": {
+       "type": "string",
+       "description": "What to check in the cabin."
+      }
+     },
+     "required": [
+      "question"
+     ]
+    }
+   }
+  }
+ ],
+ "queries": [
+  "What does the tire pressure warning light mean?",
+  "Take me to the nearest fast charger.",
+  "What's the weather like at my destination?",
+  "Make it a bit warmer on my side.",
+  "Any coffee shops open near there?",
+  "How much range do I have left?",
+  "Read my next calendar event.",
+  "What was my coffee order last time?",
+  "Is there anyone sitting in the back seat?",
+  "Do I have any unread emails?"
+ ]
+}

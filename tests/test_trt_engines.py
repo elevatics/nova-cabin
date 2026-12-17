@@ -239,8 +239,11 @@ def test_specs_from_settings_defaults_and_roles(tmp_path, monkeypatch):
     specs = specs_from_settings(settings_with(tmp_path, monkeypatch))
     assert [s.role for s in specs] == ["router", "vlm", "main"]
     main = specs[-1]
-    assert main.model == "RadixArk/Qwen4-35B-A3B-NVFP4" and main.draft_model == "RadixArk/Qwen4-35B-A3B-Dflash2"
+    assert main.model == "centml/Qwen3.6-27B-NVFP4-W4A4-mlpinf"
+    assert main.spec_method == "mtp" and main.draft_model == ""
     assert main.ifb and main.max_batch_size == 4 and main.preemption == "pause"
+    kw = llm_kwargs(main, "c")
+    assert kw["speculative_config"] == {"method": "mtp"} and kw["priority_reserved_slots"] == 1
     assert not specs[0].ifb and specs[0].max_batch_size == 1
     assert [s.role for s in specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_ROLES="router"))] == ["router"]
     none = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_PREEMPTION="none"))
@@ -248,9 +251,14 @@ def test_specs_from_settings_defaults_and_roles(tmp_path, monkeypatch):
     tuned = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_DRAFT_TOP_K="4",
                                               TRT_MAIN_VERIFY_TOKENS="16"))[-1]
     assert tuned.draft_top_k == 4 and tuned.verify_tokens == 16
-    assert specs[-1].spec_method == "dflash"
     mtp = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_SPEC_METHOD="MTP"))[-1]
     assert mtp.spec_method == "mtp" and mtp.draft_model == ""
+
+
+def test_dflash_opt_in_keeps_qwen4_draft(tmp_path, monkeypatch):
+    main = specs_from_settings(settings_with(
+        tmp_path, monkeypatch, TRT_MAIN_SPEC_METHOD="dflash", TRT_MAIN_MODEL="RadixArk/Qwen4-35B-A3B-NVFP4"))[-1]
+    assert main.spec_method == "dflash" and main.draft_model == "RadixArk/Qwen4-35B-A3B-Dflash2"
 
 
 @aio
@@ -377,3 +385,31 @@ async def test_edge_engine_disables_thinking_by_default_and_honors_overrides(stu
     thinking_eng.load()
     [c async for c in thinking_eng.stream_chat({"model": "main", "messages": []}, priority=0)]
     assert stub_edgellm.requests[-1].chat_template_kwargs == {"enable_thinking": True}
+
+
+def test_old_main_model_without_spec_method_warns(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from cabin.trt_broker.engines import warn_spec_method_defaulted
+
+    with caplog.at_level(logging.WARNING, logger="nova.trt"):
+        warn_spec_method_defaulted(settings_with(tmp_path, monkeypatch, TRT_MAIN_MODEL="old/main-model"))
+    text = caplog.text
+    assert "old/main-model" in text and "TRT_MAIN_SPEC_METHOD" in text and "mtp" in text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nova.trt"):
+        warn_spec_method_defaulted(settings_with(tmp_path, monkeypatch, TRT_MAIN_MODEL="old/m",
+                                                 TRT_MAIN_SPEC_METHOD="dflash"))
+        warn_spec_method_defaulted(settings_with(tmp_path, monkeypatch))
+    assert not caplog.records
+
+
+def test_daemon_build_warns_for_old_main_model(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from cabin.trt_broker import daemon as daemon_mod
+
+    cfg = settings_with(tmp_path, monkeypatch, TRT_MAIN_MODEL="old/main-model", TRT_ROLES="main")
+    with caplog.at_level(logging.WARNING, logger="nova.trt"):
+        daemon_mod._build_engines(cfg, False, None)
+    assert "old/main-model" in caplog.text

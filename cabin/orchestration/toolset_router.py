@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..dspy_modules import load_compiled_instructions
+from ..trt_broker.oneshot import ROUTER_SCHEMA, trt_chat_json_sync
 
 log = logging.getLogger("orchestration.router")
 
@@ -43,6 +44,44 @@ def load_surface_routing(path: Path | None = None) -> dict[str, Any]:
         return {"version": 1, "domains": {}, "a2a_backends": {}}
 
 
+def _router_messages(instructions: str, utterance: str, cockpit_state: str, valid_domains: set[str]) -> list[dict]:
+    avail = ", ".join(sorted(valid_domains))
+    return [
+        {"role": "system", "content": instructions},
+        {
+            "role": "user",
+            "content": (
+                f"utterance: {utterance}\n"
+                f"cockpit_state: {cockpit_state}\n"
+                f"available_domains: {avail}\n"
+                'Reply as JSON with a "domains" string or list.'
+            ),
+        },
+    ]
+
+
+def _trt_route_domains(
+    instructions: str,
+    utterance: str,
+    cockpit_state: str,
+    cfg: Any,
+    valid_domains: set[str],
+) -> set[str] | None:
+    """Route on the TRT router engine with guided JSON; None when the daemon fails or names no valid domain."""
+    parsed = trt_chat_json_sync(
+        cfg,
+        _router_messages(instructions, utterance, cockpit_state, valid_domains),
+        schema=ROUTER_SCHEMA,
+        lane="voice_rt",
+        max_tokens=160,
+        timeout_s=1.5,
+    )
+    items = (parsed or {}).get("domains")
+    if not isinstance(items, list):
+        return None
+    return {d for d in (str(x).strip().lower() for x in items) if d in valid_domains} or None
+
+
 def _ollama_route_domains(
     instructions: str,
     utterance: str,
@@ -53,21 +92,9 @@ def _ollama_route_domains(
     """Invoke local Ollama ``bonsai-2`` with compiled ``tool_router.json`` prompt; None on failure."""
     model = str(cfg.get("OLLAMA_ROUTER_MODEL", "bonsai-2:latest") or "bonsai-2:latest").strip()
     base = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else "http://127.0.0.1:11434"
-    avail = ", ".join(sorted(valid_domains))
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": instructions},
-            {
-                "role": "user",
-                "content": (
-                    f"utterance: {utterance}\n"
-                    f"cockpit_state: {cockpit_state}\n"
-                    f"available_domains: {avail}\n"
-                    'Reply as JSON with a "domains" string or list.'
-                ),
-            },
-        ],
+        "messages": _router_messages(instructions, utterance, cockpit_state, valid_domains),
         "stream": False,
         "temperature": 0.0,
         "max_tokens": 160,
@@ -159,6 +186,15 @@ class AutoToolsetCoordinator:
                     valid_routed = {d for d in (routed or set()) if d in self._by_domain}
                     if valid_routed:
                         matched.update(valid_routed)
+                        return matched
+                elif (
+                    cfg is not None
+                    and str(cfg.get("LLM_PROVIDER", "")).lower() == "trt_edgellm"
+                    and (not hasattr(cfg, "flag") or cfg.flag("DSPY_ROUTER_ENABLED", True))
+                ):
+                    routed = _trt_route_domains(instructions, text, cockpit_state, cfg, set(self._by_domain.keys()))
+                    if routed:
+                        matched.update(routed)
                         return matched
                 elif cfg is not None and (
                     str(cfg.get("LLM_PROVIDER", "")).lower() == "ollama" or str(cfg.get("OLLAMA_ROUTER_MODEL", ""))

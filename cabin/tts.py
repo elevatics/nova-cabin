@@ -211,13 +211,81 @@ def _phonon(cfg: Settings, require_cached: bool):
         return None
 
 
-def _cuda_tts(cfg: Settings, http: httpx.AsyncClient, model_kind: str = "cuda_phonon"):
+def _cuda_tts(cfg: Settings, http: httpx.AsyncClient, model_kind: str = "cuda_phonon", **overrides):
     url = cfg.get("CUDA_TTS_URL").strip()
     if not url:
         return None
     from .providers.tts_cuda import CudaRemoteTTS
 
-    return CudaRemoteTTS(url, http, model=model_kind, voice=cfg.get("PHONON_VOICE") or None)
+    voice = overrides["voice"] if "voice" in overrides else cfg.get("PHONON_VOICE") or None
+    return CudaRemoteTTS(url, http, model=model_kind, voice=voice)
+
+
+class FallbackTTS:
+    """Speak with ``primary``; use ``fallback`` if it fails, ends, or stays silent before its first audio.
+
+    Audio starts with the first chunk that carries PCM; chunks with only word timings before it are held back and
+    replayed ahead of it. The primary gets ``first_audio_s`` seconds to produce that chunk.
+    """
+
+    def __init__(self, primary, fallback, first_audio_s: float = 3.0) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.first_audio_s = first_audio_s
+        self.label = getattr(primary, "label", "TTS")
+
+    async def _first_audio(self, it, held: list) -> Speech | None:
+        """First chunk with audio from ``it`` (empty ones go to ``held``), or ``None`` if it ends without any."""
+        try:
+            async with asyncio.timeout(self.first_audio_s):
+                async for chunk in it:
+                    if chunk.pcm16:
+                        return chunk
+                    held.append(chunk)
+        except TimeoutError:
+            log.warning("primary TTS gave no audio within %.1fs, using fallback", self.first_audio_s)
+            return None
+        log.warning("primary TTS produced no audio, using fallback")
+        return None
+
+    async def synth_stream(self, text: str):
+        it = self.primary.synth_stream(text).__aiter__()
+        held: list[Speech] = []
+        first = None
+        try:
+            first = await self._first_audio(it, held)
+        except Exception as exc:                         # noqa: BLE001
+            log.warning("primary TTS failed before first audio, using fallback: %s", exc)
+        if first is None:
+            close = getattr(it, "aclose", None)
+            if close is not None:
+                await close()
+            async for chunk in self.fallback.synth_stream(text):
+                yield chunk
+            return
+        try:
+            for chunk in held:
+                yield chunk
+            yield first
+            async for chunk in it:
+                yield chunk
+        finally:
+            close = getattr(it, "aclose", None)
+            if close is not None:
+                await close()
+
+    async def synth(self, text: str) -> Speech:
+        try:
+            return await self.primary.synth(text)
+        except Exception as exc:                         # noqa: BLE001
+            log.warning("primary TTS failed, using fallback: %s", exc)
+            return await self.fallback.synth(text)
+
+
+def _fallback_tts(primary, fallback, first_audio_s: float = 3.0):
+    if primary is None:
+        return None
+    return FallbackTTS(primary, fallback, first_audio_s) if fallback is not None else primary
 
 
 def _system_tts(cfg: Settings):
@@ -230,6 +298,9 @@ def make_tts(cfg: Settings, http: httpx.AsyncClient):
     cands = {
         "cuda_phonon": lambda: _cuda_tts(cfg, http, "cuda_phonon"),
         "cuda_kokoro": lambda: _cuda_tts(cfg, http, "cuda_kokoro"),
+        "trt_qwen3": lambda: _fallback_tts(
+            _cuda_tts(cfg, http, "trt_qwen3", voice=None), _phonon(cfg, require_cached=False),
+            cfg.num("TTS_FALLBACK_FIRST_AUDIO_S", 3.0)),
         "phonon": lambda: _cuda_tts(cfg, http, "cuda_phonon") or _phonon(cfg, require_cached=pref == "auto"),
         "elevenlabs": lambda: cfg.get("ELEVENLABS_API_KEY") and ElevenLabsTTS(
             http, cfg.get("ELEVENLABS_API_KEY"), cfg.get("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM"),

@@ -35,11 +35,95 @@ async def test_bg_waits_while_voice_active_and_resumes():
 
 
 @aio
-async def test_other_lanes_never_wait():
+async def test_voice_rt_never_waits():
     s = LaneScheduler()
     await s.admit(Lane.VOICE_RT, "main")
-    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
     await asyncio.wait_for(s.admit(Lane.VOICE_RT, "main"), 0.1)
+    s2 = LaneScheduler(interactive_hold="turn")
+    await s2.admit(Lane.OMNI_INTERACTIVE, "vlm")
+    await asyncio.wait_for(s2.admit(Lane.VOICE_RT, "main"), 0.1)
+
+
+@aio
+async def test_interactive_waits_for_voice_prefill_then_admits():
+    s = LaneScheduler()
+    v = await s.admit(Lane.VOICE_RT, "main")
+    task = asyncio.create_task(s.admit(Lane.OMNI_INTERACTIVE, "vlm"))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert s.snapshot()["waiting_interactive"] == 1
+    s.on_first_token(v)
+    t = await asyncio.wait_for(task, 0.1)
+    assert t.lane is Lane.OMNI_INTERACTIVE
+    snap = s.snapshot()
+    assert snap["waiting_interactive"] == 0
+    assert snap["interactive_holds"] == 1 and len(snap["interactive_hold_ms"]) == 1
+
+
+@aio
+async def test_interactive_turn_mode_waits_until_release():
+    s = LaneScheduler(interactive_hold="turn")
+    v = await s.admit(Lane.VOICE_RT, "main")
+    task = asyncio.create_task(s.admit(Lane.OMNI_INTERACTIVE, "vlm"))
+    s.on_first_token(v)
+    await asyncio.sleep(0.15)
+    assert not task.done()
+    s.release(v)
+    await asyncio.wait_for(task, 0.1)
+
+
+@aio
+async def test_interactive_hold_is_bounded():
+    s = LaneScheduler(interactive_hold="turn", interactive_hold_max_s=0.05)
+    await s.admit(Lane.VOICE_RT, "main")
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.3)
+    snap = s.snapshot()
+    assert snap["interactive_holds"] == 1
+    assert len(snap["interactive_hold_ms"]) == 1 and snap["interactive_hold_ms"][0] >= 50
+
+
+@aio
+async def test_interactive_hold_deadline_counts_from_own_wait_start():
+    clock = FakeClock()
+    s = LaneScheduler(interactive_hold="turn", interactive_hold_max_s=1.0, clock=clock)
+    await s.admit(Lane.VOICE_RT, "main")
+    clock.now += 50.0
+    task = asyncio.create_task(s.admit(Lane.OMNI_INTERACTIVE, "vlm"))
+    await asyncio.sleep(0.15)
+    assert not task.done()
+    clock.now += 1.0
+    await asyncio.wait_for(task, 0.3)
+    assert s.snapshot()["interactive_hold_ms"] == [pytest.approx(1000.0)]
+
+
+@aio
+async def test_interactive_off_mode_never_waits():
+    s = LaneScheduler(interactive_hold="off")
+    await s.admit(Lane.VOICE_RT, "main")
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    snap = s.snapshot()
+    assert snap["interactive_holds"] == 0 and snap["interactive_hold_ms"] == []
+
+
+@aio
+async def test_interactive_without_voice_does_not_wait_or_record():
+    s = LaneScheduler()
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    assert s.snapshot()["interactive_holds"] == 0
+
+
+@aio
+async def test_voice_hint_and_thermal_do_not_hold_interactive():
+    s = LaneScheduler(temp_c=lambda: 90.0)
+    s.set_voice_hint(True)
+    assert s.gate_open is False
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    assert s.snapshot()["interactive_holds"] == 0
+
+
+def test_unknown_interactive_hold_mode_is_rejected():
+    with pytest.raises(ValueError):
+        LaneScheduler(interactive_hold="sometimes")
 
 
 @aio
@@ -189,7 +273,75 @@ async def test_snapshot_shape():
     await s.admit(Lane.VOICE_RT, "main")
     snap = s.snapshot()
     assert set(snap) == {"active", "waiting_bg", "gate_open", "voice_hint", "thermal_c",
-                         "thermal_hold", "yields", "pause_ms"}
+                         "thermal_hold", "yields", "pause_ms", "waiting_interactive",
+                         "interactive_holds", "interactive_hold_ms", "power_hold"}
     assert snap["active"] == {"voice_rt": 1, "omni_interactive": 0, "bg_bot": 0}
     assert snap["thermal_c"] == 61.5 and snap["thermal_hold"] is False
     assert snap["gate_open"] is False and snap["yields"] == 0 and snap["pause_ms"] == []
+
+
+@aio
+async def test_power_alarm_holds_bg_not_voice():
+    alarm = [True]
+    s = LaneScheduler(power_alarm=lambda: alarm[0], interactive_hold="off")
+    task = asyncio.create_task(s.admit(Lane.BG_BOT, "main"))
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    voice = await asyncio.wait_for(s.admit(Lane.VOICE_RT, "main"), 0.1)
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    s.release(voice)
+    assert s.snapshot()["power_hold"] is True
+    assert s.snapshot()["interactive_holds"] == 0
+    alarm[0] = False
+    await asyncio.wait_for(task, 0.5)
+    assert s.snapshot()["power_hold"] is False
+
+
+def test_raising_power_alarm_reads_as_no_hold():
+    def boom():
+        raise OSError("sensor")
+
+    s = LaneScheduler(power_alarm=boom)
+    assert s.gate_open is True
+    assert s.snapshot()["power_hold"] is False
+
+
+@aio
+async def test_bg_yields_at_slice_on_power_alarm():
+    alarm = [False]
+    s = LaneScheduler(slice_tokens=4, power_alarm=lambda: alarm[0])
+    t = await s.admit(Lane.BG_BOT, "main")
+    assert s.on_tokens(t, 4) is SliceDecision.CONTINUE
+    alarm[0] = True
+    assert s.on_tokens(t, 1) is SliceDecision.CONTINUE
+    assert s.on_tokens(t, 3) is SliceDecision.YIELD
+
+
+@aio
+async def test_interactive_hold_max_nonpositive_is_off():
+    s = LaneScheduler(interactive_hold="turn", interactive_hold_max_s=0.0)
+    await s.admit(Lane.VOICE_RT, "main")
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    snap = s.snapshot()
+    assert snap["interactive_holds"] == 0 and snap["interactive_hold_ms"] == []
+
+
+@aio
+async def test_on_first_token_ignores_non_voice_tickets():
+    s = LaneScheduler()
+    t = await s.admit(Lane.BG_BOT, "main")
+    s.on_first_token(t)
+    assert t.past_prefill is False
+
+
+@aio
+@pytest.mark.parametrize("mode", ["prefill", "turn"])
+async def test_power_alarm_never_holds_interactive(mode):
+    s = LaneScheduler(interactive_hold=mode, power_alarm=lambda: True)
+    bg = asyncio.create_task(s.admit(Lane.BG_BOT, "main"))
+    await asyncio.sleep(0.02)
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    snap = s.snapshot()
+    assert snap["interactive_holds"] == 0 and snap["interactive_hold_ms"] == []
+    assert snap["power_hold"] is True and not bg.done()
+    bg.cancel()

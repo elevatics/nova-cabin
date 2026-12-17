@@ -4,7 +4,8 @@
     base URL, Groq, xAI, Gemini and Claude through their OpenAI-compatible endpoints) with the behaviours the
     stock services lack:
 
-* the system message is rebuilt from a callable on every inference (time, GPS, battery, plugin lines);
+* the system message is rebuilt from a callable on every inference (time, GPS, battery, plugin lines); with a
+  ``live`` callable the system message is static and that state rides on the newest user message instead;
 * a provider that rejects ``stream_options`` gets one retry without it and is remembered;
 * the end of each model round says whether the round called tools (``had_tool_calls``) and whether it was the
   last one the cap allows (``last_round``), so a stage downstream knows the turn's end without watching the tool
@@ -43,6 +44,7 @@ from pipecat.services.openrouter.llm import OpenRouterLLMService
 
 from ..config import Settings
 from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
+from ..prompt_prefix import attach_live_context
 from ..think_filter import ThinkStripper
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import shared_trt_async_http_client
@@ -50,6 +52,7 @@ from ..trt_broker.openai_transport import shared_trt_async_http_client
 log = logging.getLogger("pipeline.llm")
 
 SystemFactory = Callable[[], dict]
+LiveFactory = Callable[[], str]
 ErrorHook = Callable[[BaseException], None]
 
 CONNECT_TIMEOUT_S = 10.0
@@ -175,8 +178,10 @@ class CabinLLMMixin:
 
     def __init__(self, *args, system: SystemFactory | None = None, on_error: ErrorHook | None = None,
                  send_usage: bool = True, health_bus=None, model_source: Callable[[], str | None] | None = None,
-                 bypass_pii: bool = False, strip_think: bool = False, **kwargs) -> None:
+                 bypass_pii: bool = False, strip_think: bool = False, live: LiveFactory | None = None,
+                 **kwargs) -> None:
         self._system_factory = system
+        self._live_factory = live
         self._model_source = model_source
         self.on_error = on_error
         self.health_bus = health_bus  # bus that gets ``runtime.health`` when another model answers
@@ -218,6 +223,8 @@ class CabinLLMMixin:
             else:
                 messages.insert(0, system)
             params["messages"] = messages
+        if self._live_factory is not None and params.get("messages"):
+            params["messages"] = attach_live_context(list(params["messages"]), self._live_factory())
         if params.get("messages") and not self._bypass_pii:
             params["messages"] = get_redactor().redact_messages(list(params["messages"]))
         return params
@@ -413,7 +420,7 @@ NO_STREAM_OPTIONS = frozenset({"anthropic"})
 
 
 def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_error: ErrorHook | None = None,
-                     events=None):
+                     events=None, live: LiveFactory | None = None):
     """The Pipecat service for ``Settings.llm()``; None when no provider has a key.
 
     Raises ``NotImplementedError`` for a provider this pipeline does not drive (the caller keeps the engine loop)."""
@@ -426,7 +433,7 @@ def make_llm_service(cfg: Settings, *, system: SystemFactory | None = None, on_e
         now = cfg.llm()
         return now["model"] if now and now["provider"] == provider else None
 
-    kwargs: dict = {"system": system, "on_error": on_error, "health_bus": events, "api_key": conf["api_key"],
+    kwargs: dict = {"system": system, "live": live, "on_error": on_error, "health_bus": events, "api_key": conf["api_key"],
                     "model_source": current_model}
     if provider == "openrouter":
         cls = CabinOpenRouterLLMService

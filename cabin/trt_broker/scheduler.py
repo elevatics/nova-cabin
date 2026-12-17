@@ -20,6 +20,7 @@ NATIVE_PRIORITY: dict[Lane, int] = {Lane.VOICE_RT: -1, Lane.OMNI_INTERACTIVE: 0,
 
 _RECHECK_S = 0.1
 _PAUSE_HISTORY = 64
+HOLD_MODES = ("off", "prefill", "turn")
 
 
 def parse_lane(name: str) -> Lane:
@@ -42,6 +43,7 @@ class Ticket:
     native_pause: bool
     admitted_at: float
     tokens: int = 0
+    past_prefill: bool = False
 
 
 class LaneScheduler:
@@ -53,15 +55,27 @@ class LaneScheduler:
         thermal_hysteresis_c: float = 3.0,
         temp_c: Callable[[], float | None] = lambda: None,
         clock: Callable[[], float] = time.monotonic,
+        interactive_hold: str = "prefill",
+        interactive_hold_max_s: float = 2.0,
+        power_alarm: Callable[[], bool] = lambda: False,
     ) -> None:
+        if interactive_hold not in HOLD_MODES:
+            raise ValueError(f"interactive_hold must be one of {HOLD_MODES}, got {interactive_hold!r}")
+        self._interactive_hold = "off" if interactive_hold_max_s <= 0 else interactive_hold
+        self._interactive_max_s = interactive_hold_max_s
         self._slice = slice_tokens
         self._limit = thermal_limit_c
         self._hyst = thermal_hysteresis_c
         self._temp_c = temp_c
+        self._power_alarm = power_alarm
+        self._power_hold = False
         self._clock = clock
         self._ids = itertools.count(1)
         self._active: dict[int, Ticket] = {}
         self._waiting_bg = 0
+        self._waiting_interactive = 0
+        self._interactive_holds = 0
+        self._interactive_hold_ms: deque[float] = deque(maxlen=_PAUSE_HISTORY)
         self._voice_hint = False
         self._thermal_hold = False
         self._last_temp: float | None = None
@@ -83,12 +97,19 @@ class LaneScheduler:
         elif temp < self._limit - self._hyst:
             self._thermal_hold = False
 
+    def _sample_power(self) -> None:
+        try:
+            self._power_hold = bool(self._power_alarm())
+        except Exception:  # noqa: BLE001 - any sensor failure means no alarm
+            self._power_hold = False
+
     def _voice_active(self) -> bool:
         return any(t.lane is Lane.VOICE_RT for t in self._active.values())
 
     def _refresh(self) -> bool:
         self._sample_thermal()
-        open_ = not (self._voice_active() or self._voice_hint or self._thermal_hold)
+        self._sample_power()
+        open_ = not (self._voice_active() or self._voice_hint or self._thermal_hold or self._power_hold)
         if open_:
             self._closed_at = None
         elif self._closed_at is None:
@@ -110,6 +131,36 @@ class LaneScheduler:
             except TimeoutError:
                 pass
 
+    def _interactive_blocked(self) -> bool:
+        if self._interactive_hold == "off":
+            return False
+        voice = [t for t in self._active.values() if t.lane is Lane.VOICE_RT]
+        if self._interactive_hold == "turn":
+            return bool(voice)
+        return any(not t.past_prefill for t in voice)
+
+    async def _wait_interactive(self) -> None:
+        started = self._clock()
+        waited = False
+        self._waiting_interactive += 1
+        try:
+            while self._interactive_blocked():
+                remaining = self._interactive_max_s - (self._clock() - started)
+                if remaining <= 0:
+                    waited = True
+                    break
+                waited = True
+                self._changed.clear()
+                try:
+                    await asyncio.wait_for(self._changed.wait(), min(_RECHECK_S, remaining))
+                except TimeoutError:
+                    pass
+        finally:
+            self._waiting_interactive -= 1
+            if waited:
+                self._interactive_holds += 1
+                self._interactive_hold_ms.append((self._clock() - started) * 1000.0)
+
     async def admit(self, lane: Lane, engine: str, *, native_pause: bool = False) -> Ticket:
         if lane is Lane.BG_BOT:
             self._waiting_bg += 1
@@ -117,6 +168,8 @@ class LaneScheduler:
                 await self.wait_gate()
             finally:
                 self._waiting_bg -= 1
+        elif lane is Lane.OMNI_INTERACTIVE:
+            await self._wait_interactive()
         ticket = Ticket(next(self._ids), lane, engine, native_pause, self._clock())
         self._active[ticket.id] = ticket
         self._refresh()
@@ -126,6 +179,13 @@ class LaneScheduler:
         if self._active.pop(ticket.id, None) is None:
             return
         self._refresh()
+        self._notify()
+
+    def on_first_token(self, ticket: Ticket) -> None:
+        """Voice tickets only; idempotent."""
+        if ticket.lane is not Lane.VOICE_RT or ticket.past_prefill:
+            return
+        ticket.past_prefill = True
         self._notify()
 
     def set_voice_hint(self, active: bool) -> None:
@@ -157,10 +217,14 @@ class LaneScheduler:
         return {
             "active": active,
             "waiting_bg": self._waiting_bg,
+            "waiting_interactive": self._waiting_interactive,
+            "interactive_holds": self._interactive_holds,
+            "interactive_hold_ms": list(self._interactive_hold_ms),
             "gate_open": gate_open,
             "voice_hint": self._voice_hint,
             "thermal_c": self._last_temp,
             "thermal_hold": self._thermal_hold,
+            "power_hold": self._power_hold,
             "yields": self._yields,
             "pause_ms": list(self._pause_ms),
         }

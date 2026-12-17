@@ -15,13 +15,14 @@ import asyncio
 import io
 import json
 import logging
+import os
 import sys
 import time
 import wave
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import uvicorn
@@ -30,6 +31,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -43,8 +45,11 @@ if str(ROOT) not in sys.path:
 
 from cabin.audio import TTS_SR, resample, to_pcm16
 from cabin.pipeline.pseudo_stream import PrefixStabilizer
-from cabin.providers.stt_cuda import CudaSTT
+from cabin.trt_broker.engines import DEFAULT_CACHE_MAX_GB
 from cabin.tts import split_clauses
+
+if TYPE_CHECKING:
+    from cabin.providers.stt_cuda import CudaSTT
 
 log = logging.getLogger("stt.cuda.server")
 
@@ -71,7 +76,16 @@ TTS_MODEL_ALIASES: dict[str, str] = {
     "cuda_kokoro": "cuda_kokoro",
     "kokoro": "cuda_kokoro",
     "kokoro_onnx": "cuda_kokoro",
+    "trt_qwen3": "trt_qwen3",
+    "qwen3-tts": "trt_qwen3",
+    "qwen/qwen3-tts-12hz-0.6b-customvoice": "trt_qwen3",
 }
+
+QWEN3_TTS_DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+QWEN3_TALKER_TEMPERATURE = 0.01
+QWEN3_TALKER_TOP_K = 1
+QWEN3_MAX_INPUT_LEN = 4096
+QWEN3_MAX_KV_CACHE_CAPACITY = 8192
 
 
 def resolve_model_kind(raw: str | None, fallback: str = "cuda_cohere") -> str:
@@ -89,7 +103,7 @@ def resolve_tts_model_kind(raw: str | None, fallback: str = "cuda_phonon") -> st
         return fallback
     if key in TTS_MODEL_ALIASES:
         return TTS_MODEL_ALIASES[key]
-    raise ValueError(f"Unsupported TTS model {raw!r}; expected cuda_phonon or cuda_kokoro")
+    raise ValueError(f"Unsupported TTS model {raw!r}; expected cuda_phonon, cuda_kokoro or trt_qwen3")
 
 
 def _ort_providers() -> list[str]:
@@ -153,11 +167,72 @@ class _KokoroTtsBackend:
                 yield bytes(int(TTS_SR * pause_ms / 1000) * 2)
 
 
+class _Qwen3TrtTtsBackend:
+    """TensorRT Edge-LLM Qwen3-TTS backend streaming 24 kHz mono PCM16."""
+
+    def __init__(
+        self,
+        model: str = QWEN3_TTS_DEFAULT_MODEL,
+        cache_dir: str = "",
+        speaker: str = "",
+        cache_max_gb: float = DEFAULT_CACHE_MAX_GB,
+    ) -> None:
+        from tensorrt_edgellm.server.runtime.engine import AudioParams, load_model
+
+        self._audio_params = AudioParams
+        self._speaker = speaker
+        kw: dict[str, Any] = {
+            "model": model,
+            "max_batch_size": 1,
+            "max_input_len": QWEN3_MAX_INPUT_LEN,
+            "max_kv_cache_capacity": QWEN3_MAX_KV_CACHE_CAPACITY,
+            "engine_cache_max_size_gb": cache_max_gb,
+        }
+        if cache_dir:
+            kw["cache_dir"] = cache_dir
+        self._model = load_model(**kw)
+
+    def stream_pcm_chunks(self, text: str, *, voice: str | None = None):
+        params = self._audio_params(
+            voice=voice or self._speaker,
+            talker_temperature=QWEN3_TALKER_TEMPERATURE,
+            talker_top_k=QWEN3_TALKER_TOP_K,
+        )
+        for clause, pause_ms in split_clauses(text, 180) or [(text, 0)]:
+            for delta in self._model.generate_speech_stream(clause, params):
+                pcm = getattr(delta, "audio_bytes", b"")
+                if pcm:
+                    yield bytes(pcm)
+            if pause_ms > 0:
+                yield bytes(int(TTS_SR * pause_ms / 1000) * 2)
+
+
+def _cache_max_gb() -> float:
+    """Engine cache cap shared with the TRT daemon, from ``TRT_CACHE_MAX_GB``."""
+    try:
+        return float(os.environ.get("TRT_CACHE_MAX_GB", "").strip() or DEFAULT_CACHE_MAX_GB)
+    except ValueError:
+        return DEFAULT_CACHE_MAX_GB
+
+
+def _default_stt_backend(kind: str):
+    from cabin.providers.stt_cuda import CudaSTT
+
+    return CudaSTT(kind=kind)
+
+
 def _default_tts_backend(kind: str):
     if kind == "cuda_phonon":
         return _PhononTtsBackend()
     if kind == "cuda_kokoro":
         return _KokoroTtsBackend()
+    if kind == "trt_qwen3":
+        return _Qwen3TrtTtsBackend(
+            os.environ.get("TRT_TTS_MODEL", "").strip() or QWEN3_TTS_DEFAULT_MODEL,
+            cache_dir=os.path.expanduser(os.environ.get("TRT_EDGE_CACHE", "").strip()),
+            speaker=os.environ.get("TRT_TTS_SPEAKER", "").strip(),
+            cache_max_gb=_cache_max_gb(),
+        )
     raise ValueError(f"Unsupported TTS backend: {kind}")
 
 
@@ -199,10 +274,11 @@ def create_app(
     default_tts_model: str = "cuda_phonon",
     backend_factory: Callable[[str], CudaSTT] | None = None,
     tts_backend_factory: Callable[[str], Any] | None = None,
+    tts_only: bool = False,
 ) -> FastAPI:
     canonical_default = resolve_model_kind(default_model)
     canonical_tts_default = resolve_tts_model_kind(default_tts_model)
-    factory = backend_factory or (lambda kind: CudaSTT(kind=kind))
+    factory = backend_factory or _default_stt_backend
     tts_factory = tts_backend_factory or _default_tts_backend
     backends: dict[str, CudaSTT] = {}
     tts_backends: dict[str, Any] = {}
@@ -257,17 +333,19 @@ def create_app(
             "supported_models": ["cuda_cohere", "cuda_nemotron"],
             "tts_default_model": canonical_tts_default,
             "loaded_tts_models": sorted(tts_backends.keys()),
-            "supported_tts_models": ["cuda_phonon", "cuda_kokoro"],
+            "supported_tts_models": ["cuda_phonon", "cuda_kokoro", "trt_qwen3"],
+            "tts_only": tts_only,
             "ort_providers": _ort_providers(),
         }
 
-    @app.post("/v1/audio/transcriptions")
     async def transcriptions(
         file: UploadFile = File(...),  # noqa: B008
         model: str = Form(canonical_default),
         language: str = Form("en"),
         response_format: str = Form("json"),
     ):
+        if tts_only:
+            raise HTTPException(status_code=503, detail="STT disabled (--tts-only)")
         try:
             kind = resolve_model_kind(model, canonical_default)
         except ValueError as exc:
@@ -284,9 +362,22 @@ def create_app(
             return PlainTextResponse(text)
         return JSONResponse({"text": text, "model": kind})
 
+    async def transcriptions_disabled(request: Request):
+        _ = request
+        return JSONResponse({"detail": "STT disabled (--tts-only)"}, status_code=503)
+
+    if tts_only:
+        app.post("/v1/audio/transcriptions")(transcriptions_disabled)
+    else:
+        app.post("/v1/audio/transcriptions")(transcriptions)
+
     @app.websocket("/ws/stt")
     async def ws_stt(ws: WebSocket):
         await ws.accept()
+        if tts_only:
+            await ws.send_json({"type": "error", "detail": "STT disabled (--tts-only)"})
+            await ws.close(code=1013)
+            return
         kind = canonical_default
         language = "en"
         pcm_buf = bytearray()
@@ -448,6 +539,21 @@ def create_app(
     return app
 
 
+def _warn_if_no_ws_library() -> None:
+    import importlib.util
+
+    for name in ("websockets", "wsproto"):
+        try:
+            if importlib.util.find_spec(name) is not None:
+                return
+        except (ImportError, ValueError):
+            continue
+    log.warning(
+        "neither websockets nor wsproto is importable: /ws/tts is refused and clients fall back to "
+        "non-streaming POST /v1/audio/speech; install websockets in this environment for streaming TTS"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     ap = argparse.ArgumentParser(description="Thor CUDA STT Microservice (cuda_cohere | cuda_nemotron)")
@@ -455,14 +561,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--default-model", default="cuda_cohere")
     ap.add_argument("--default-tts-model", default="cuda_phonon")
+    ap.add_argument("--tts-only", action="store_true", help="Serve TTS only; never construct an STT backend")
     ap.add_argument("--preload", action="store_true", help="Warm the default model on startup")
     ap.add_argument("--preload-tts", action="store_true", help="Warm the default TTS model on startup")
     args = ap.parse_args(argv)
 
-    app = create_app(default_model=args.default_model, default_tts_model=args.default_tts_model)
-    if args.preload:
+    app = create_app(
+        default_model=args.default_model, default_tts_model=args.default_tts_model, tts_only=args.tts_only,
+    )
+    if args.tts_only:
+        _warn_if_no_ws_library()
+    if args.preload and not args.tts_only:
         kind = resolve_model_kind(args.default_model)
-        backend = CudaSTT(kind=kind)
+        backend = _default_stt_backend(kind)
         backend.warm()
         app.state.backends[kind] = backend
     if args.preload_tts:

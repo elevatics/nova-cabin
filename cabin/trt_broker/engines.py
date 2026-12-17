@@ -18,6 +18,10 @@ _STATUS_CODES = {400: "bad_request", 404: "unknown_model", 413: "bad_request", 4
 _ROLE_ORDER = ("router", "vlm", "main")
 
 
+DEFAULT_CACHE_MAX_GB = 150.0
+DEFAULT_MAIN_MODEL = "centml/Qwen3.6-27B-NVFP4-W4A4-mlpinf"
+
+
 @dataclass(frozen=True)
 class EngineSpec:
     role: str
@@ -32,7 +36,7 @@ class EngineSpec:
     verify_tokens: int | None = None
     context_cache: bool = True
     preemption: str = "pause"
-    cache_max_gb: float = 150.0
+    cache_max_gb: float = DEFAULT_CACHE_MAX_GB
     enable_thinking: bool = False
 
 
@@ -85,13 +89,22 @@ def _optional_int(cfg, key: str) -> int | None:
     return int(raw) if raw else None
 
 
+def warn_spec_method_defaulted(cfg) -> None:
+    """Warn when an overridden main model silently takes the default speculative method."""
+    model = cfg.get("TRT_MAIN_MODEL", "").strip()
+    if model and model != DEFAULT_MAIN_MODEL and not cfg.get("TRT_MAIN_SPEC_METHOD", "").strip():
+        log.warning(
+            "TRT_MAIN_MODEL=%s with TRT_MAIN_SPEC_METHOD unset: the speculative method defaulted to mtp; "
+            "set TRT_MAIN_SPEC_METHOD explicitly (mtp, dflash or none)", model)
+
+
 def specs_from_settings(cfg) -> list[EngineSpec]:
     wanted = {r.strip() for r in cfg.get("TRT_ROLES", "main,vlm,router").split(",") if r.strip()}
     # Edge-LLM prunes the shared engine cache LRU-first above its cap (50 GiB by default), which would evict
     # the smaller bundles while main builds.
-    cap = float(cfg.num("TRT_CACHE_MAX_GB", 150.0))
+    cap = float(cfg.num("TRT_CACHE_MAX_GB", DEFAULT_CACHE_MAX_GB))
     think = cfg.flag("TRT_THINK", False)
-    method = cfg.get("TRT_MAIN_SPEC_METHOD", "dflash").strip().lower()
+    method = cfg.get("TRT_MAIN_SPEC_METHOD", "mtp").strip().lower()
     # An empty setting reads as unset, so the DFlash2 draft default must not leak into mtp or none.
     draft = cfg.get("TRT_MAIN_DRAFT", "RadixArk/Qwen4-35B-A3B-Dflash2") if method == "dflash" else ""
     all_specs = {
@@ -100,7 +113,7 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
         "vlm": EngineSpec("vlm", cfg.get("TRT_VLM_MODEL", "google/gemma-4-E4B-it"),
                           cache_max_gb=cap, enable_thinking=think),
         "main": EngineSpec(
-            "main", cfg.get("TRT_MAIN_MODEL", "RadixArk/Qwen4-35B-A3B-NVFP4"),
+            "main", cfg.get("TRT_MAIN_MODEL", DEFAULT_MAIN_MODEL),
             draft_model=draft,
             spec_method=method,
             max_batch_size=int(cfg.num("TRT_MAIN_BATCH", 4)), ifb=True,

@@ -52,6 +52,7 @@ class CudaRemoteTTS:
             except ImportError:
                 ws_fn = None
 
+        started = False
         if ws_fn is not None:
             try:
                 words = clean.split()
@@ -73,6 +74,7 @@ class CudaRemoteTTS:
                                 else []
                             )
                             word_idx += n_take
+                            started = True
                             yield Speech(pcm, chunk_words)
                         elif isinstance(frame, str):
                             msg = json.loads(frame)
@@ -83,7 +85,9 @@ class CudaRemoteTTS:
                                     yield Speech(b"", estimate_words(" ".join(words[word_idx:]), 0.25))
                                 return
                 return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
+                if started:
+                    raise
                 log.debug("CUDA WS TTS unavailable, falling back to HTTP /v1/audio/speech: %s", exc)
 
         r = await self.http.post(

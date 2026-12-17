@@ -10,6 +10,7 @@ import pytest
 from aio_helper import aio
 
 from cabin.config import Settings
+from cabin.thor_hw import HwSample
 from cabin.trt_broker import daemon as daemon_mod
 from cabin.trt_broker.client import TrtClient, TrtError
 from cabin.trt_broker.daemon import SocketInUse, SocketPathError, TrtDaemon
@@ -471,6 +472,28 @@ def test_serve_exits_nonzero_when_socket_path_is_not_a_socket(tmp_path, capsys):
     assert path.read_text() == "precious"
 
 
+def test_serve_rejects_invalid_interactive_hold_cleanly(tmp_path, capsys):
+    cfg = Settings({"TRT_DAEMON_SOCK": str(tmp_path / "d.sock"), "TRT_INTERACTIVE_HOLD": "sometimes"})
+    rc = asyncio.run(daemon_mod._serve(cfg, {"main": FakeEngine("main")}, None))
+    err = capsys.readouterr().err.strip()
+    assert rc == 2 and "TRT_INTERACTIVE_HOLD" in err and "\n" not in err
+
+
+def test_power_source_follows_overcurrent_watch():
+    class Sampler:
+        def __init__(self) -> None:
+            self.sample = HwSample(ts_s=0.0, oc_events={"oc3": 0})
+
+        def latest(self):
+            return self.sample
+
+    sampler = Sampler()
+    read = daemon_mod._power_source(sampler, hold_s=5.0)
+    assert read() is False
+    sampler.sample = HwSample(ts_s=1.0, oc_events={"oc3": 4})
+    assert read() is True
+
+
 @aio
 async def test_non_stream_bg_request_preempted_by_voice_completes_after_voice_ends(tmp_path):
     from cabin.trt_broker.scheduler import Lane
@@ -511,3 +534,44 @@ def test_serve_logs_listening_and_engine_ready(tmp_path, caplog):
         assert asyncio.run(run()) == 0
     text = caplog.text
     assert f"listening on {cfg.trt_daemon_sock()}" in text and "engine main ready" in text
+
+
+async def _first_chunk_time(client, model, lane):
+    loop = asyncio.get_running_loop()
+    async for _ in client.chat_completions(body(model), lane=lane):
+        return loop.time()
+    raise AssertionError("no chunk")
+
+
+@aio
+async def test_voice_tool_call_round_releases_ticket_before_scene_ask(tmp_path):
+    call = [{"index": 0, "id": "c1", "function": {"name": "cabin_scene_ask", "arguments": "{\"q\": \"ahead\"}"}}]
+    rig = await started(tmp_path, main=FakeEngine("main", tokens=["Let me look"], tool_calls=call),
+                        vlm=FakeEngine("vlm"))
+    try:
+        [c async for c in rig.client.chat_completions(body("main"), lane="voice_rt")]
+        t0 = asyncio.get_running_loop().time()
+        first = await asyncio.wait_for(_first_chunk_time(rig.client, "vlm", "omni_interactive"), 0.5)
+        assert first - t0 < 0.1
+        snap = rig.sched.snapshot()
+        assert snap["active"]["voice_rt"] == 0
+        assert snap["interactive_holds"] == 0
+        assert rig.daemon.stats()["scheduler"]["active"]["voice_rt"] == 0
+    finally:
+        await rig.daemon.close()
+
+
+@aio
+async def test_interactive_waits_for_concurrent_voice_prefill(tmp_path):
+    rig = await started(tmp_path, main=FakeEngine("main", tokens=["a", "b"], first_delay_s=0.2),
+                        vlm=FakeEngine("vlm"))
+    try:
+        voice = asyncio.create_task(_first_chunk_time(rig.client, "main", "voice_rt"))
+        await wait_for(lambda: rig.engines["main"].started == 1)
+        await asyncio.sleep(0.02)
+        vlm = asyncio.create_task(_first_chunk_time(rig.client, "vlm", "omni_interactive"))
+        t_voice, t_vlm = await asyncio.wait_for(asyncio.gather(voice, vlm), 2)
+        assert t_vlm >= t_voice
+        assert rig.sched.snapshot()["interactive_holds"] == 1
+    finally:
+        await rig.daemon.close()

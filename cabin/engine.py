@@ -48,6 +48,7 @@ from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
 from .services.maps import Maps
+from .prompt_prefix import attach_live_context, stable_tool_order, static_prefix_enabled
 from .orchestra import OFFLINE_LINE, OFFLINE_REPEAT_S, is_ambiguous_failure, is_connection_error
 from .stt import make_stt
 from .telemetry import genai, otel
@@ -1466,43 +1467,83 @@ class Engine:
             return ""
         return ("\n" + line) if line else ""
 
-    def _system(self, hint: str = "") -> dict:
+    _RULES = (
+        "Rules:\n"
+        "- Your words are spoken aloud. Reply in 1–2 short sentences (max ~35 words). No lists, markdown, "
+        "URLs or emoji. Say numbers the way a person would.\n"
+        "- The screen shows rich cards from tools, so don't read every detail aloud; give the headline and the "
+        "one thing that matters.\n"
+        "- Use tools for anything about places, routes, charging, weather, current events or facts that may "
+        "have changed. Never invent places, prices, hours or scores.\n"
+        "- For anything about 'here', 'near me', 'my area' or local news, call web_search with local=true "
+        "(news=true for news); to say where the car is, call get_current_location; for the date or time, "
+        "call get_datetime.\n"
+        "- For trips use plan_trip; for 'take me to'/'navigate' use navigate_to; for nearby things use "
+        "find_places; for general questions use web_search.\n"
+        "- Keep the driver safe: no long readouts, no video, no texting while driving.\n"
+        "- The driver's words come from speech recognition and can be misheard. Ignore a garbled greeting "
+        "at the start (the wake phrase, e.g. 'Hey, in homa' or 'Hello Swan'). When a name doesn't match "
+        "anything but sounds like an item, place or option you just showed (e.g. 'Somersault' or "
+        "'SummerShock' for samosa), ask 'Did you mean samosa?' instead of saying it isn't there.")
+
+    def _persona(self) -> str:
         v = self.vehicle
-        from .tools import local_now
-        now = local_now(v)
         name = self.cfg.get("ASSISTANT_NAME", "Aria")
-        units = "metric (km, °C)" if self.cfg.metric else "imperial (miles, °F)"
-        return {"role": "system", "content": (
-            f"You are {name}, the voice assistant built into a {v.name}. You are talking to the driver "
-            f"({self.cfg.get('DRIVER_NAME', 'Driver')}) while they drive.\n"
+        return (f"You are {name}, the voice assistant built into a {v.name}. You are talking to the driver "
+                f"({self.cfg.get('DRIVER_NAME', 'Driver')}) while they drive.\n")
+
+    def _units(self) -> str:
+        return "metric (km, °C)" if self.cfg.metric else "imperial (miles, °F)"
+
+    def _state_line(self, now) -> str:
+        """The clock, the car's position and its battery and cabin state."""
+        v = self.vehicle
+        return (
             f"Now: {now.strftime('%A %B %-d %Y, %-I:%M %p')}. Car location: "
             + (f"{v.place} ({v.lat:.4f},{v.lon:.4f}), from the GPS. "
                if v.fix_state in ("fix", "last") and getattr(v, "place_resolved", False)
                else f"GPS {v.lat:.4f},{v.lon:.4f}, city not looked up yet (call get_current_location). "
                if v.fix_state in ("fix", "last")
                else "unknown, no GPS position yet (call get_current_location; never assume a city). ") +
-            f"Battery {v.battery_pct:.0f}% (~{v.range_mi:.0f} mi range). Cabin {v.cabin_temp_f:.0f}°F. Units: {units}.\n"
-            "Rules:\n"
-            "- Your words are spoken aloud. Reply in 1–2 short sentences (max ~35 words). No lists, markdown, "
-            "URLs or emoji. Say numbers the way a person would.\n"
-            "- The screen shows rich cards from tools, so don't read every detail aloud; give the headline and the "
-            "one thing that matters.\n"
-            "- Use tools for anything about places, routes, charging, weather, current events or facts that may "
-            "have changed. Never invent places, prices, hours or scores.\n"
-            "- For anything about 'here', 'near me', 'my area' or local news, call web_search with local=true "
-            "(news=true for news); to say where the car is, call get_current_location; for the date or time, "
-            "call get_datetime.\n"
-            "- For trips use plan_trip; for 'take me to'/'navigate' use navigate_to; for nearby things use "
-            "find_places; for general questions use web_search.\n"
-            "- Keep the driver safe: no long readouts, no video, no texting while driving.\n"
-            "- The driver's words come from speech recognition and can be misheard. Ignore a garbled greeting "
-            "at the start (the wake phrase, e.g. 'Hey, in homa' or 'Hello Swan'). When a name doesn't match "
-            "anything but sounds like an item, place or option you just showed (e.g. 'Somersault' or "
-            "'SummerShock' for samosa), ask 'Did you mean samosa?' instead of saying it isn't there."
+            f"Battery {v.battery_pct:.0f}% (~{v.range_mi:.0f} mi range). Cabin {v.cabin_temp_f:.0f}°F.")
+
+    def _speaker_line(self) -> str:
+        return ("\n" + self.speaker.line()) if self.speaker is not None and self.speaker.line() else ""
+
+    def _static_system(self) -> dict:
+        """The system message with nothing in it that changes within a session."""
+        return {"role": "system", "content": f"{self._persona()}Units: {self._units()}.\n{self._RULES}"}
+
+    def _live_context(self, hint: str = "") -> str:
+        """What the static system message leaves out: the moved lines, in their original order."""
+        from .tools import local_now
+        now = local_now(self.vehicle)
+        parts = [self._state_line(now), *self.system_extra, self._route_line(), self._order_line(now),
+                 self._speaker_line(), hint]
+        return "\n".join(p.lstrip("\n") for p in parts if p)
+
+    def _static_prefix(self) -> bool:
+        return static_prefix_enabled(self.cfg)
+
+    def _request_messages(self, hint: str = "") -> list[dict]:
+        """The messages of one model request; the history itself is never changed."""
+        if self._static_prefix():
+            return [self._static_system(), *attach_live_context(self.messages, self._live_context(hint))]
+        return [self._system(hint), *self.messages]
+
+    def _system(self, hint: str = "") -> dict:
+        if self._static_prefix():
+            return self._static_system()
+        from .tools import local_now
+        now = local_now(self.vehicle)
+        return {"role": "system", "content": (
+            self._persona()
+            + self._state_line(now) + f" Units: {self._units()}.\n"
+            + self._RULES
             + "".join("\n" + line for line in self.system_extra)
             + self._route_line()
             + self._order_line(now)
-            + (("\n" + self.speaker.line()) if self.speaker is not None and self.speaker.line() else "")
+            + self._speaker_line()
             + (("\n" + hint) if hint else ""))}
 
     async def _respond(self, user_text: str) -> None:
@@ -1624,9 +1665,12 @@ class Engine:
                 llm_t0, llm_first, usage = time.monotonic(), None, None
                 try:
                     orch = getattr(self, "orchestrator", None)
-                    turn_schemas = orch.select_tools(self.tools.schemas, user_text) if orch is not None else self.tools.schemas
+                    if self._static_prefix():
+                        turn_schemas = stable_tool_order(self.tools.schemas)
+                    else:
+                        turn_schemas = orch.select_tools(self.tools.schemas, user_text) if orch is not None else self.tools.schemas
                     async with asyncio.timeout(max(0.0, budget - (time.monotonic() - t0)) if compound else None):
-                        async for ev in self.llm.stream([self._system(hint)] + self.messages, turn_schemas):
+                        async for ev in self.llm.stream(self._request_messages(hint), turn_schemas):
                             if ev[0] in ("text", "tool_calls"):
                                 self._mark("first_token")
                                 if llm_first is None:

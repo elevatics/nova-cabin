@@ -41,6 +41,7 @@ from ..brain.sentences import split_sentences
 from ..brain.short_tts import SHORT_TTS_CUT, ShortTTS, active_limit
 from ..engine import clean_for_speech
 from .guarantee import FirstTokenFrame, ToolGuarantee
+from ..prompt_prefix import stable_tool_order, static_prefix_enabled
 from .llm_service import make_llm_service
 from .observers import CabinMetricsObserver
 from .player_sink import SentenceDoneFrame
@@ -278,14 +279,24 @@ class BrainTurn:
 
     def system(self) -> dict:
         """The system message of the next inference."""
+        return self.e._system(self._hint_text())
+
+    def _hint_text(self) -> str:
         extra = self.flow_hint() if self.flow_hint is not None else ""
-        return self.e._system("\n".join(x for x in (self.hint, extra) if x))
+        return "\n".join(x for x in (self.hint, extra) if x)
+
+    def live(self) -> str:
+        """The volatile state of the next inference, for the newest user message (static prefix only)."""
+        return self.e._live_context(self._hint_text())
+
+    def _tool_schemas(self, schemas: list[dict]) -> list[dict]:
+        return stable_tool_order(schemas) if static_prefix_enabled(self.e.cfg) else schemas
 
     # ── tools ────────────────────────────────────────────────────
     def bind_tools(self) -> None:
         """Offer the engine's tools (including the plugins' and agents') to the model and register their handlers."""
         names = tool_names(self.e.tools.schemas)
-        self.context.set_tools(tools_schema(self.e.tools.schemas) if names else NOT_GIVEN)
+        self.context.set_tools(tools_schema(self._tool_schemas(self.e.tools.schemas)) if names else NOT_GIVEN)
         self.runner.register(self.llm, [] if self.flows_own_handlers else [n for n in names if n not in self._bound])
         self._bound = names
         self.llm.tool_cap = self.budget.limit
@@ -298,7 +309,7 @@ class BrainTurn:
         if tool_names(self.e.tools.schemas) != self._bound:
             self.bind_tools()
         orch = getattr(self.e, "orchestrator", None)
-        if orch is not None and user_text:
+        if orch is not None and user_text and not static_prefix_enabled(self.e.cfg):
             selected = orch.select_tools(self.e.tools.schemas, user_text)
             if selected:
                 self.context.set_tools(tools_schema(selected))
@@ -537,7 +548,8 @@ def make_brain(engine) -> BrainTurn | None:
     """A turn loop over the configured provider, or None (reason logged) when the engine loop must stay."""
     turn = BrainTurn(engine)
     try:
-        llm = make_llm_service(engine.cfg, system=turn.system, on_error=turn.failed)
+        llm = make_llm_service(engine.cfg, system=turn.system, on_error=turn.failed,
+                               live=turn.live if static_prefix_enabled(engine.cfg) else None)
     except NotImplementedError as e:
         log.warning("%s; the engine loop answers", e)
         return None

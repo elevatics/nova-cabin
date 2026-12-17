@@ -1,4 +1,4 @@
-"""Benchmarks for the local TensorRT Edge-LLM daemon: ttft, pause and memory.
+"""Benchmarks for the local TensorRT Edge-LLM daemon: ttft, warm-prefix, pause and memory.
 
 ``--fake`` starts an in-process scripted daemon on a temporary socket and drives the same client code
 path against it; its reports are labelled ``Fake`` and carry no hardware meaning.
@@ -35,6 +35,10 @@ WARM_REQUESTS = 5
 TTFT_MAX_TOKENS = 64
 PAUSE_BG_MAX_TOKENS = 512
 PAUSE_VOICE_DELAY_S = 1.0
+LANES = ("voice_rt", "omni_interactive", "bg_bot")
+WARM_PREFIX_PATH = ROOT / "scripts" / "data" / "warm_prefix.json"
+WARM_PREFIX_MAX_TOKENS = 48
+_CACHE_KEYS = ("reused_tokens", "matched_tokens", "hit_sequences", "admitted_sequences")
 
 
 def provenance(fake: bool) -> str:
@@ -42,10 +46,10 @@ def provenance(fake: bool) -> str:
 
 
 @asynccontextmanager
-async def fake_daemon(*, tokens: int, delay_s: float) -> AsyncIterator[str]:
+async def fake_daemon(*, tokens: int, delay_s: float, tool_calls: list[dict] | None = None) -> AsyncIterator[str]:
     with tempfile.TemporaryDirectory(prefix="trt-bench-") as tmp:
         sock = str(Path(tmp) / "d.sock")
-        engines = {"main": FakeEngine("main", tokens=["tok "] * tokens, delay_s=delay_s)}
+        engines = {"main": FakeEngine("main", tokens=["tok "] * tokens, delay_s=delay_s, tool_calls=tool_calls)}
         daemon = TrtDaemon(engines, LaneScheduler(), sock)
         await daemon.start()
         try:
@@ -67,27 +71,59 @@ def _body(model: str, *, max_tokens: int, user: str = USER_PROMPT, **extra: Any)
 
 
 def _has_token(chunk: dict) -> bool:
-    return any((c.get("delta") or {}).get("content") for c in chunk.get("choices") or ())
+    return any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
+               for c in chunk.get("choices") or ())
 
 
-async def _timed_request(client: TrtClient, model: str) -> tuple[float, float, int]:
-    """Return (ttft_ms, decode_tok_s, tokens) for one greedy request."""
+def _merge_tool_calls(acc: dict[int, dict[str, Any]], deltas: list[dict]) -> None:
+    """Fold OpenAI streaming tool-call deltas into ``acc`` keyed by call index."""
+    for pos, d in enumerate(deltas):
+        cur = acc.setdefault(d.get("index", pos), {"id": "", "name": "", "arguments": ""})
+        cur["id"] = d.get("id") or cur["id"]
+        fn = d.get("function") or {}
+        cur["name"] = fn.get("name") or cur["name"]
+        cur["arguments"] += fn.get("arguments") or ""
+
+
+async def _stream_timed(client: TrtClient, body: dict[str, Any], lane: str) -> dict[str, Any]:
+    """Stream one request and return its ttft, decode rate, token counts and reply text."""
     t0 = time.perf_counter()
     first = last = None
-    tokens = 0
-    async for chunk in client.chat_completions(_body(model, max_tokens=TTFT_MAX_TOKENS), lane="voice_rt"):
+    tokens = prompt_tokens = 0
+    parts: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    async for chunk in client.chat_completions(body, lane=lane):
         if _has_token(chunk):
             now = time.perf_counter()
             first = first if first is not None else now
             last = now
+            for c in chunk.get("choices") or ():
+                delta = c.get("delta") or {}
+                parts.append(delta.get("content") or "")
+                _merge_tool_calls(calls, delta.get("tool_calls") or [])
         usage = chunk.get("usage")
-        if usage and usage.get("completion_tokens") is not None:
-            tokens = int(usage["completion_tokens"])
+        if usage:
+            if usage.get("completion_tokens") is not None:
+                tokens = int(usage["completion_tokens"])
+            if usage.get("prompt_tokens") is not None:
+                prompt_tokens = int(usage["prompt_tokens"])
     if first is None:
         raise TrtError("engine_error", "no tokens streamed")
     span = (last - first) if last is not None else 0.0
-    tok_s = (tokens - 1) / span if span > 0 and tokens > 1 else 0.0
-    return (first - t0) * 1000.0, tok_s, tokens
+    return {
+        "ttft_ms": (first - t0) * 1000.0,
+        "tok_s": (tokens - 1) / span if span > 0 and tokens > 1 else 0.0,
+        "tokens": tokens,
+        "prompt_tokens": prompt_tokens,
+        "reply": "".join(parts),
+        "tool_calls": [calls[i] for i in sorted(calls)],
+    }
+
+
+async def _timed_request(client: TrtClient, model: str, *, lane: str = "voice_rt") -> tuple[float, float, int]:
+    """Return (ttft_ms, decode_tok_s, tokens) for one greedy request."""
+    r = await _stream_timed(client, _body(model, max_tokens=TTFT_MAX_TOKENS), lane)
+    return r["ttft_ms"], r["tok_s"], r["tokens"]
 
 
 def _num_delta(before: dict, after: dict) -> dict:
@@ -103,26 +139,91 @@ def _num_delta(before: dict, after: dict) -> dict:
     return out
 
 
-async def run_ttft(sock: str, model: str, reps: int) -> dict[str, Any]:
+def cache_reuse(delta_cc: dict) -> dict[str, Any]:
+    """Summarise a context-cache counter delta; ``reuse_ratio`` is reused/matched tokens."""
+    out: dict[str, Any] = {k: delta_cc.get(k) or 0 for k in _CACHE_KEYS}
+    out["reuse_ratio"] = out["reused_tokens"] / out["matched_tokens"] if out["matched_tokens"] else None
+    return {k: out[k] for k in (*_CACHE_KEYS, "reuse_ratio")}
+
+
+def load_warm_prefix(path: Path = WARM_PREFIX_PATH) -> tuple[str, list[dict], list[str]]:
+    """Return (system prompt, tool schemas, driver queries) for the multi-turn warm-prefix run."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["system"], data["tools"], data["queries"]
+
+
+async def run_ttft(sock: str, model: str, reps: int, *, lane: str = "voice_rt") -> dict[str, Any]:
     client = TrtClient(sock)
     for _ in range(WARM_REQUESTS):
-        await _timed_request(client, model)
+        await _timed_request(client, model, lane=lane)
     before = await client.stats()
     ttfts: list[float] = []
     rates: list[float] = []
     for _ in range(reps):
-        ttft, tok_s, _tokens = await _timed_request(client, model)
+        ttft, tok_s, _tokens = await _timed_request(client, model, lane=lane)
         ttfts.append(ttft)
         rates.append(tok_s)
     after = await client.stats()
     return {
         "model": model,
+        "lane": lane,
         "reps": reps,
         "warm_requests": WARM_REQUESTS,
         "ttft_p50_ms": percentile(ttfts, 50.0),
         "ttft_p95_ms": percentile(ttfts, 95.0),
         "decode_tok_s_p50": percentile(rates, 50.0),
         "engine_stats": {"before": before, "after": after, "delta": _num_delta(before, after)},
+    }
+
+
+def _assistant_turn(result: dict[str, Any], turn: int) -> list[dict[str, Any]]:
+    """History entries for one reply: plain text, or an assistant tool round with canned tool results."""
+    calls = [{**c, "id": c["id"] or f"call_{turn}_{n}"} for n, c in enumerate(result["tool_calls"])]
+    if not calls:
+        return [{"role": "assistant", "content": result["reply"]}]
+    assistant = {
+        "role": "assistant",
+        "content": result["reply"],
+        "tool_calls": [{"id": c["id"], "type": "function",
+                        "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}} for c in calls],
+    }
+    return [assistant, *({"role": "tool", "tool_call_id": c["id"], "content": '{"ok": true}'} for c in calls)]
+
+
+async def run_warm_prefix(sock: str, model: str, *, lane: str = "voice_rt", turns: int = 10) -> dict[str, Any]:
+    """Drive a growing multi-turn conversation over one static prefix and report KV cache reuse."""
+    system, tools, queries = load_warm_prefix()
+    client = TrtClient(sock)
+    history: list[dict[str, Any]] = []
+    per_turn: list[dict[str, Any]] = []
+    before = await client.stats()
+    for i in range(turns):
+        messages = [{"role": "system", "content": system}, *history,
+                    {"role": "user", "content": queries[i % len(queries)]}]
+        body = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "stream": True,
+            "temperature": 0,
+            "max_tokens": WARM_PREFIX_MAX_TOKENS,
+            "stream_options": {"include_usage": True},
+        }
+        r = await _stream_timed(client, body, lane)
+        per_turn.append({"turn": i + 1, "ttft_ms": r["ttft_ms"], "prompt_tokens": r["prompt_tokens"]})
+        history += [messages[-1], *_assistant_turn(r, i)]
+    after = await client.stats()
+    delta = _num_delta(before, after)
+    cc = ((delta.get("engines") or {}).get(model) or {}).get("context_cache") or {}
+    ttfts = [t["ttft_ms"] for t in per_turn]
+    return {
+        "model": model,
+        "lane": lane,
+        "turns": turns,
+        "ttft_p50_ms": percentile(ttfts, 50.0),
+        "ttft_p95_ms": percentile(ttfts, 95.0),
+        "per_turn": per_turn,
+        "context_cache": cache_reuse(cc),
     }
 
 
@@ -194,7 +295,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     if args.cmd == "memory":
         return run_memory(args.baseline_mb)
     if args.fake:
-        tokens, delay = (TTFT_MAX_TOKENS, 0.0005) if args.cmd == "ttft" else (PAUSE_BG_MAX_TOKENS, 0.004)
+        tokens, delay = {
+            "ttft": (TTFT_MAX_TOKENS, 0.0005),
+            "warm-prefix": (WARM_PREFIX_MAX_TOKENS, 0.0005),
+        }.get(args.cmd, (PAUSE_BG_MAX_TOKENS, 0.004))
         async with fake_daemon(tokens=tokens, delay_s=delay) as sock:
             return await _dispatch(args, sock)
     return await _dispatch(args, args.sock or Settings.load().trt_daemon_sock())
@@ -202,15 +306,18 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
 async def _dispatch(args: argparse.Namespace, sock: str) -> dict[str, Any]:
     if args.cmd == "ttft":
-        return await run_ttft(sock, args.model, args.reps)
+        return await run_ttft(sock, args.model, args.reps, lane=args.lane)
+    if args.cmd == "warm-prefix":
+        return await run_warm_prefix(sock, args.model, lane=args.lane)
     return await run_pause(sock, args.model)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="TensorRT Edge-LLM daemon benchmarks")
-    ap.add_argument("cmd", choices=("ttft", "pause", "memory"))
+    ap.add_argument("cmd", choices=("ttft", "warm-prefix", "pause", "memory"))
     ap.add_argument("--sock", default=None, help="daemon socket (default: TRT_DAEMON_SOCK or the runtime dir)")
     ap.add_argument("--model", default="main")
+    ap.add_argument("--lane", choices=LANES, default="voice_rt", help="scheduler lane for ttft and warm-prefix")
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--baseline-mb", type=float, default=None, help="RAM used with the daemon stopped, for the delta")
     ap.add_argument("--out", type=Path, default=None)

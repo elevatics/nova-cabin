@@ -82,6 +82,39 @@ class TempStats:
         }
 
 
+def oc_delta(prev: dict[str, int], cur: dict[str, int]) -> dict[str, int]:
+    """Per-counter increase between two readings; counters missing from either side are skipped."""
+    return {k: max(0, cur[k] - prev[k]) for k in prev if k in cur}
+
+
+class OverCurrentWatch:
+    """Tracks over-current counter growth and critical hwmon alarms from successive samples."""
+
+    def __init__(self, hold_s: float = 5.0, clock=time.monotonic) -> None:
+        self._hold_s = hold_s
+        self._clock = clock
+        self._prev: dict[str, int] | None = None
+        self._last_event_at: float | None = None
+        self.events: dict[str, int] = {}
+        self.last_alarms: list[str] = []
+
+    def update(self, sample: HwSample | None) -> bool:
+        """Fold in a sample; True while within ``hold_s`` of the last over-current evidence."""
+        now = self._clock()
+        if sample is not None:
+            self.last_alarms = list(sample.hwmon_alarms)
+            fresh = False
+            if self._prev is not None:
+                for key, n in oc_delta(self._prev, sample.oc_events).items():
+                    if n > 0:
+                        self.events[key] = self.events.get(key, 0) + n
+                        fresh = True
+            self._prev = {**(self._prev or {}), **sample.oc_events}
+            if fresh or any("crit_alarm" in a for a in sample.hwmon_alarms):
+                self._last_event_at = now
+        return self._last_event_at is not None and now - self._last_event_at < self._hold_s
+
+
 @dataclass(slots=True)
 class HwSummary:
     """Aggregated hardware telemetry summary for a benchmark window."""
@@ -102,6 +135,7 @@ class HwSummary:
     joules_per_turn: float | None = None
     temps: dict[str, TempStats] = field(default_factory=dict)
     thermal_throttle_flags: list[str] = field(default_factory=list)
+    oc_event_deltas: dict[str, int] = field(default_factory=dict)
     avg_gpu_util_pct: float | None = None
     peak_gpu_util_pct: float | None = None
     avg_cpu_util_pct: float | None = None
@@ -129,6 +163,7 @@ class HwSummary:
             "joules_per_turn": _round_opt(self.joules_per_turn, 2),
             "temps": {k: v.to_dict() for k, v in self.temps.items()},
             "thermal_throttle_flags": list(self.thermal_throttle_flags),
+            "oc_event_deltas": dict(self.oc_event_deltas),
             "avg_gpu_util_pct": _round_opt(self.avg_gpu_util_pct, 1),
             "peak_gpu_util_pct": _round_opt(self.peak_gpu_util_pct, 1),
             "avg_cpu_util_pct": _round_opt(self.avg_cpu_util_pct, 1),
@@ -428,7 +463,8 @@ def summarize_samples(
     cpu_temps: list[float] = []
     soc_temps: list[float] = []
     tj_temps: list[float] = []
-    oc_series: dict[str, list[int]] = {}
+    oc_first: dict[str, int] = {}
+    oc_last: dict[str, int] = {}
     alarm_set: set[str] = set()
 
     for s in samples:
@@ -462,7 +498,8 @@ def summarize_samples(
         if soc_vals:
             soc_temps.append(max(soc_vals))
         for oc_key, oc_val in s.oc_events.items():
-            oc_series.setdefault(oc_key, []).append(oc_val)
+            oc_first.setdefault(oc_key, oc_val)
+            oc_last[oc_key] = oc_val
         alarm_set.update(s.hwmon_alarms)
 
     avg_power_w: float | None = None
@@ -492,9 +529,8 @@ def summarize_samples(
             j_per_turn = total_energy_j / turns
 
     throttle_flags = sorted(alarm_set)
-    for oc_key, counts in sorted(oc_series.items()):
-        if len(counts) >= 2 and counts[-1] > counts[0]:
-            throttle_flags.append(f"{oc_key}_delta:{counts[-1] - counts[0]}")
+    oc_event_deltas = {k: n for k, n in sorted(oc_delta(oc_first, oc_last).items()) if n > 0}
+    throttle_flags.extend(f"{k}_delta:{n}" for k, n in oc_event_deltas.items())
     if tj_temps and max(tj_temps) >= throttle_tj_c:
         throttle_flags.append(f"tj_high:{max(tj_temps):.1f}C")
 
@@ -524,6 +560,7 @@ def summarize_samples(
             "tj": _temp_stats(tj_temps),
         },
         thermal_throttle_flags=throttle_flags,
+        oc_event_deltas=oc_event_deltas,
         avg_gpu_util_pct=(sum(gpu_utils) / len(gpu_utils)) if gpu_utils else None,
         peak_gpu_util_pct=max(gpu_utils) if gpu_utils else None,
         avg_cpu_util_pct=(sum(cpu_utils) / len(cpu_utils)) if cpu_utils else None,
@@ -950,6 +987,10 @@ def aggregate_hw_summaries(summaries: list[HwSummary]) -> HwSummary:
             if flag not in seen_flags:
                 seen_flags.add(flag)
                 flags.append(flag)
+    oc_totals: dict[str, int] = {}
+    for s in valid:
+        for key, n in s.oc_event_deltas.items():
+            oc_totals[key] = oc_totals.get(key, 0) + n
 
     tok_per_j = (
         total_tokens / total_energy
@@ -987,6 +1028,7 @@ def aggregate_hw_summaries(summaries: list[HwSummary]) -> HwSummary:
         joules_per_turn=j_per_turn,
         temps=temps,
         thermal_throttle_flags=flags,
+        oc_event_deltas=oc_totals,
         avg_gpu_util_pct=(sum(gpu_u_vals) / len(gpu_u_vals)) if gpu_u_vals else None,
         peak_gpu_util_pct=max(gpu_u_peaks) if gpu_u_peaks else None,
         avg_cpu_util_pct=(sum(cpu_u_vals) / len(cpu_u_vals)) if cpu_u_vals else None,

@@ -12,12 +12,14 @@ import socket
 import stat
 import sys
 
+from cabin.thor_hw import OverCurrentWatch
 from cabin.trt_broker.client import TrtError, health_sync
 from cabin.trt_broker.engines import (
     EdgeLLMEngine,
     Engine,
     FakeEngine,
     specs_from_settings,
+    warn_spec_method_defaulted,
 )
 from cabin.trt_broker.protocol import (
     ProtocolError,
@@ -27,6 +29,7 @@ from cabin.trt_broker.protocol import (
 )
 from cabin.trt_broker.scheduler import (
     NATIVE_PRIORITY,
+    Lane,
     LaneScheduler,
     SliceDecision,
     parse_lane,
@@ -187,6 +190,8 @@ class TrtDaemon:
                 await send({"type": "chunk", "chunk": chunk})
                 n = _delta_tokens(chunk, counted)
                 counted += n
+                if n and lane is Lane.VOICE_RT:
+                    self._sched.on_first_token(ticket)
                 if n and not _is_terminal(chunk) and self._sched.on_tokens(ticket, n) is SliceDecision.YIELD:
                     raise ProtocolError("preempted", "yielded to a higher-priority request; retry")
             await send({"type": "end"})
@@ -321,11 +326,21 @@ def _temperature_source(sampler):
     return read
 
 
+def _power_source(sampler, hold_s: float):
+    watch = OverCurrentWatch(hold_s=hold_s)
+
+    def read() -> bool:
+        return watch.update(sampler.latest())
+
+    return read
+
+
 def _build_engines(cfg, fake: bool, roles: list[str] | None) -> dict[str, Engine]:
     if fake:
         wanted = roles or list(cfg.get("TRT_ROLES", "main,vlm,router").replace(" ", "").split(","))
         order = [r for r in ("router", "vlm", "main") if r in wanted]
         return {r: FakeEngine(r, tokens=["fake", " reply"]) for r in order}
+    warn_spec_method_defaulted(cfg)
     specs = specs_from_settings(cfg)
     if roles:
         specs = [s for s in specs if s.role in roles]
@@ -334,10 +349,20 @@ def _build_engines(cfg, fake: bool, roles: list[str] | None) -> dict[str, Engine
 
 
 async def _serve(cfg, engines: dict[str, Engine], sampler) -> int:
-    scheduler = LaneScheduler(
-        thermal_limit_c=cfg.num("TRT_THERMAL_LIMIT_C", 78.0),
-        temp_c=_temperature_source(sampler) if sampler is not None else (lambda: None),
-    )
+    extra = {}
+    if sampler is not None:
+        extra["temp_c"] = _temperature_source(sampler)
+        extra["power_alarm"] = _power_source(sampler, cfg.num("TRT_OC_HOLD_S", 5.0))
+    try:
+        scheduler = LaneScheduler(
+            thermal_limit_c=cfg.num("TRT_THERMAL_LIMIT_C", 78.0),
+            interactive_hold=cfg.get("TRT_INTERACTIVE_HOLD", "prefill").lower(),
+            interactive_hold_max_s=cfg.num("TRT_INTERACTIVE_HOLD_MAX_MS", 2000.0) / 1000.0,
+            **extra,
+        )
+    except ValueError as e:
+        print(f"invalid TRT_INTERACTIVE_HOLD: {e}", file=sys.stderr)
+        return 2
     daemon = TrtDaemon(engines, scheduler, cfg.trt_daemon_sock())
     try:
         await daemon.start()

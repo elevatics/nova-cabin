@@ -11,9 +11,12 @@ if str(ROOT) not in sys.path:
 
 from cabin.thor_hw import (
     HwSample,
+    HwSummary,
+    OverCurrentWatch,
     ThorHardwareSampler,
     aggregate_hw_summaries,
     integrate_energy_j,
+    oc_delta,
     parse_nvidia_smi_line,
     parse_tegrastats_line,
     percentile,
@@ -180,3 +183,75 @@ def test_offline_sampler_window_and_aggregation():
     assert agg.total_energy_j is not None and agg.total_energy_j > 0
     assert agg.output_tok_per_joule is not None and agg.output_tok_per_joule > 0
     assert agg.joules_per_turn is not None and agg.joules_per_turn > 0
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 10.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_oc_delta_counts_increase_only():
+    assert oc_delta({"oc3": 10, "oc1": 4}, {"oc3": 15, "oc1": 2, "oc2": 9}) == {"oc3": 5, "oc1": 0}
+
+
+def test_overcurrent_watch_holds_then_clears():
+    clock = _Clock()
+    w = OverCurrentWatch(hold_s=5.0, clock=clock)
+    assert w.update(HwSample(ts_s=0.0, oc_events={"oc3": 0})) is False
+    assert w.update(HwSample(ts_s=1.0, oc_events={"oc3": 3})) is True
+    clock.now += 2.0
+    assert w.update(HwSample(ts_s=2.0, oc_events={"oc3": 3})) is True
+    clock.now += 6.0
+    assert w.update(HwSample(ts_s=3.0, oc_events={"oc3": 3})) is False
+    assert w.events == {"oc3": 3}
+
+
+def test_overcurrent_watch_stale_sample_keeps_baseline():
+    w = OverCurrentWatch(clock=_Clock())
+    w.update(HwSample(ts_s=0.0, oc_events={"oc3": 5}))
+    w.update(HwSample(ts_s=1.0, oc_events={}))
+    w.update(HwSample(ts_s=2.0, oc_events={"oc3": 6}))
+    assert w.events == {"oc3": 1}
+
+
+def test_overcurrent_watch_crit_alarm_holds():
+    w = OverCurrentWatch(clock=_Clock())
+    alarm = "ina3221:curr1_crit_alarm=1"
+    assert w.update(HwSample(ts_s=0.0, hwmon_alarms=[alarm])) is True
+    assert w.last_alarms == [alarm]
+    assert OverCurrentWatch(clock=_Clock()).update(
+        HwSample(ts_s=0.0, hwmon_alarms=["ina3221:curr1_warn_alarm=1"])
+    ) is False
+
+
+def test_overcurrent_watch_counter_reset_is_quiet():
+    w = OverCurrentWatch(clock=_Clock())
+    assert w.update(HwSample(ts_s=0.0, oc_events={"oc3": 100})) is False
+    assert w.update(HwSample(ts_s=1.0, oc_events={"oc3": 5})) is False
+    assert w.update(HwSample(ts_s=2.0, oc_events={"oc3": 5})) is False
+    assert w.events.get("oc3", 0) == 0
+    assert w.update(None) is False
+
+
+def test_summary_reports_oc_event_deltas():
+    samples = [
+        HwSample(ts_s=0.0, vin_power_w=20.0, oc_events={"oc3": 0}),
+        HwSample(ts_s=1.0, vin_power_w=30.0, oc_events={"oc3": 7}),
+    ]
+    summary = summarize_samples(samples, interval_ms=100, duration_s=1.0)
+    assert summary.oc_event_deltas == {"oc3": 7}
+    assert summary.to_dict()["oc_event_deltas"] == {"oc3": 7}
+    assert "oc3_delta:7" in summary.thermal_throttle_flags
+
+
+def test_aggregate_sums_oc_event_deltas():
+    parts = [
+        HwSummary(sample_count=2, duration_s=1.0, oc_event_deltas={"oc3": 4, "oc1": 2}),
+        HwSummary(sample_count=2, duration_s=1.0, oc_event_deltas={"oc3": 3}),
+    ]
+    agg = aggregate_hw_summaries(parts)
+    assert agg.oc_event_deltas == {"oc3": 7, "oc1": 2}
+    assert agg.to_dict()["oc_event_deltas"] == {"oc3": 7, "oc1": 2}
