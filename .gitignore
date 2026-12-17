@@ -4,7 +4,9 @@ __pycache__/
 .venv-asr/
 .venv-qwen-asr/
 .venv-dspy/
-benchmarks/
+benchmarks/*
+!benchmarks/__init__.py
+!benchmarks/car_bench/
 .pytest_cache/
 .ruff_cache/
 .env

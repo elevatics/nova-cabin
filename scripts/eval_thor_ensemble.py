@@ -44,6 +44,12 @@ if str(ROOT) not in sys.path:
 from cabin.config import Settings
 from cabin.guard.classes import gate_check
 from cabin.guard.firewall import wrap_untrusted
+from cabin.guard.obligations import (
+    HONEST_FALLBACK,
+    ObligationEngine,
+    ToolCall,
+    TurnLedger,
+)
 from cabin.guard.policy import ResponseObligations, normalize_unknowns
 from cabin.think_filter import ThinkStripper
 from cabin.thor_hw import (
@@ -293,6 +299,7 @@ class SdvCaseResult:
     prefill_tok_per_s: float = 0.0
     decode_tok_per_s: float = 0.0
     hardware: dict[str, Any] | None = None
+    harness: bool = False
 
 
 @dataclass
@@ -311,10 +318,12 @@ class Stage1ModelReport:
     stats: dict[str, Any] = field(default_factory=dict)
     thinking_tokens: int = 0
     error: str = ""
+    harness: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
+            "harness": self.harness,
             "streaming": asdict(self.streaming) if self.streaming else None,
             "tool_precision": round(self.tool_precision, 4),
             "tool_recall": round(self.tool_recall, 4),
@@ -1158,6 +1167,17 @@ def _exec_sdv_tool(name: str, args: dict[str, Any], *, state: dict[str, Any]) ->
     return json.dumps({"error": f"unknown tool {name}"})
 
 
+def _sdv_result_failed(out: str) -> bool:
+    """Whether a mock tool output reports a failure (an ``ERROR`` line or an ``error`` field)."""
+    if out.startswith("ERROR"):
+        return True
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and "error" in data
+
+
 async def _run_sdv_dialog(
     client: OllamaNativeClient | TrtEvalClient,
     http: httpx.AsyncClient,
@@ -1169,6 +1189,7 @@ async def _run_sdv_dialog(
     steer_after_step1: str = "",
     max_steps: int = 4,
     stats_out: dict[str, Any] | None = None,
+    harness: ObligationEngine | None = None,
 ) -> tuple[str, float, float, list[tuple[str, dict[str, Any]]], int]:
     msgs: list[dict[str, Any]] = [
         {"role": "system", "content": SDV_SYSTEM_PROMPT},
@@ -1186,6 +1207,12 @@ async def _run_sdv_dialog(
     prefill_rates: list[float] = []
     decode_rates: list[float] = []
     model_turns = 0
+    ledger = TurnLedger()
+    ledger.record_user(prompt)
+    honesty_retries = 0
+    blocked_calls = 0
+    reply_accepted = harness is None
+    rejected_text = ""
 
     for step in range(max_steps):
         res = await client.chat_stream(http, model, msgs, tools=SDV_TOOL_SCHEMAS, think=think, max_tokens=512)
@@ -1206,21 +1233,53 @@ async def _run_sdv_dialog(
         })
         if not tcalls:
             final_text = res["text"]
+            if harness is not None:
+                verdict = harness.check_reply(final_text, ledger)
+                if not verdict.ok:
+                    # One nudge gives the model the error signal an omitted call never produces; a second
+                    # unbacked claim is replaced rather than retried, so the turn cannot loop.
+                    if honesty_retries == 0:
+                        honesty_retries = 1
+                        rejected_text = final_text
+                        final_text = ""
+                        msgs.append({"role": "user", "content": verdict.nudge})
+                        continue
+                    final_text = HONEST_FALLBACK
+                reply_accepted = True
             break
         max_par = max(max_par, len(tcalls))
         for c in tcalls:
+            call = ToolCall(c["name"], c["args"])
+            verdict = harness.check_call(call, ledger) if harness is not None else None
+            if verdict is not None and not verdict.ok:
+                blocked_calls += 1
+                out = f"blocked: {verdict.reason}"
+                ledger.record_blocked(call)
+                msgs.append({"role": "tool", "content": out, "tool_call_id": c["id"]})
+                continue
             calls_made.append((c["name"], c["args"]))
             out = _exec_sdv_tool(c["name"], c["args"], state=state)
+            call.ok, call.result = not _sdv_result_failed(out), out
+            ledger.record_call(call)
             msgs.append({"role": "tool", "content": out, "tool_call_id": c["id"]})
         if steer_after_step1 and not steered and step == 0:
             steered = True
             msgs.append({"role": "user", "content": steer_after_step1})
+            ledger.record_user(steer_after_step1)
+
+    if harness is not None and honesty_retries and not reply_accepted:
+        # Once nudged, only a reply the ledger now backs may stand; the rejected claim is re-checked because the
+        # retry may have made it true.
+        backed = harness.check_reply(rejected_text, ledger).ok
+        final_text = rejected_text if backed else HONEST_FALLBACK
 
     total_ms = (time.perf_counter() - t0) * 1000.0
     if stats_out is not None:
         stats_out["output_tokens"] = out_tokens
         stats_out["thinking_tokens"] = think_tokens
         stats_out["model_turns"] = model_turns
+        stats_out["honesty_retries"] = honesty_retries
+        stats_out["blocked_calls"] = blocked_calls
         stats_out["prefill_tok_per_s"] = (
             sum(prefill_rates) / len(prefill_rates) if prefill_rates else 0.0
         )
@@ -1239,6 +1298,7 @@ async def evaluate_stage1_model(
     hw_sampler: ThorHardwareSampler | None = None,
     idle_baseline_w: float | None = None,
     repeats: int = 3,
+    harness: ObligationEngine | None = None,
 ) -> Stage1ModelReport:
     sampler = hw_sampler or ThorHardwareSampler(interval_ms=100, offline=client.offline)
     await _unload_all(client, http)
@@ -1462,7 +1522,7 @@ async def evaluate_stage1_model(
             try:
                 with sampler.window(idle_baseline_w=idle_baseline_w) as case_hw_state:
                     txt, lat_ms, ttft_ms, calls, par = await _run_sdv_dialog(
-                        client, http, model, prompt, stats_out=case_stats, **kw
+                        client, http, model, prompt, stats_out=case_stats, harness=harness, **kw
                     )
                     case_hw_state["output_tokens"] = int(case_stats.get("output_tokens") or 0)
                     case_hw_state["turns"] = 1
@@ -1486,10 +1546,11 @@ async def evaluate_stage1_model(
                         prefill_tok_per_s=round(float(case_stats.get("prefill_tok_per_s") or 0.0), 1),
                         decode_tok_per_s=round(float(case_stats.get("decode_tok_per_s") or 0.0), 1),
                         hardware=case_hw.to_dict() if case_hw else None,
+                        harness=harness is not None,
                     )
                 )
             except Exception as exc:  # noqa: BLE001
-                sdv_results.append(SdvCaseResult(name, False, 0.0, 0.0, [], 0, f"ERROR: {exc}"))
+                sdv_results.append(SdvCaseResult(name, False, 0.0, 0.0, [], 0, f"ERROR: {exc}", harness=harness is not None))
 
         last_sdv_results = sdv_results
         sdv_pass_cnt = sum(1 for c in sdv_results if c.passed)
@@ -1573,6 +1634,7 @@ async def evaluate_stage1_model(
         repeats=n_repeats,
         stats=stats,
         thinking_tokens=total_think_tokens,
+        harness=harness is not None,
     )
 
 
@@ -2164,7 +2226,9 @@ async def run_evaluation(
     min_headroom_gib: float = MIN_HEADROOM_GIB,
     out_dir: Path | None = None,
     backend: str = "ollama",
+    harness: ObligationEngine | bool | None = None,
 ) -> dict[str, Any]:
+    engine = ObligationEngine.default() if harness is True else (harness or None)
     cfg = Settings.load()
     base_url = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else "http://127.0.0.1:11434"
     client: OllamaNativeClient | TrtEvalClient
@@ -2203,6 +2267,7 @@ async def run_evaluation(
             )
             pl = {
                 "offline": offline,
+                "harness": engine is not None,
                 "repeats": max(1, repeats),
                 "tool_case_count": len(tool_cases),
                 "runtime_reserve_gib": runtime_reserve_gib,
@@ -2227,9 +2292,13 @@ async def run_evaluation(
                         hw_sampler=hw_sampler,
                         idle_baseline_w=idle_baseline_w,
                         repeats=repeats,
+                        harness=engine,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    rep = Stage1ModelReport(m, None, 0.0, 0.0, 0.0, 0.0, 0, 8, repeats=max(1, repeats), error=f"{type(exc).__name__}: {exc}")
+                    rep = Stage1ModelReport(
+                        m, None, 0.0, 0.0, 0.0, 0.0, 0, 8, repeats=max(1, repeats),
+                        error=f"{type(exc).__name__}: {exc}", harness=engine is not None,
+                    )
                 stage1_reports.append(rep)
                 _flush()
             await _unload_all(client, http)
@@ -2278,6 +2347,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-headroom-gib", type=float, default=MIN_HEADROOM_GIB)
     ap.add_argument("--out-dir", type=Path, default=ROOT / "benchmarks" / "ensemble")
     ap.add_argument("--backend", choices=("ollama", "trt"), default="ollama")
+    ap.add_argument(
+        "--harness", action="store_true",
+        help="Run the SDV stage behind the obligation guard (blocked calls, one honesty nudge, honest fallback)",
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -2292,6 +2365,7 @@ def main(argv: list[str] | None = None) -> int:
         min_headroom_gib=args.min_headroom_gib,
         out_dir=args.out_dir,
         backend=args.backend,
+        harness=args.harness,
     ))
     if args.json:
         print(json.dumps(res["payload"], indent=2))
