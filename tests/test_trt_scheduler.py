@@ -128,10 +128,11 @@ def test_unknown_interactive_hold_mode_is_rejected():
 
 @aio
 async def test_slice_yield_only_at_boundary_when_gate_closed():
-    s = LaneScheduler()
+    temps = [50.0]
+    s = LaneScheduler(temp_c=lambda: temps[0])
     bg = await s.admit(Lane.BG_BOT, "vlm")
     assert s.on_tokens(bg, 10) is SliceDecision.CONTINUE
-    await s.admit(Lane.VOICE_RT, "main")
+    temps[0] = 90.0
     assert s.on_tokens(bg, 5) is SliceDecision.CONTINUE
     assert s.on_tokens(bg, 1) is SliceDecision.YIELD
     assert s.snapshot()["yields"] == 1 and len(s.snapshot()["pause_ms"]) == 1
@@ -274,7 +275,7 @@ async def test_snapshot_shape():
     snap = s.snapshot()
     assert set(snap) == {"active", "waiting_bg", "gate_open", "voice_hint", "thermal_c",
                          "thermal_hold", "yields", "pause_ms", "waiting_interactive",
-                         "interactive_holds", "interactive_hold_ms", "power_hold"}
+                         "interactive_holds", "interactive_hold_ms", "power_hold", "voice_cooldown"}
     assert snap["active"] == {"voice_rt": 1, "omni_interactive": 0, "bg_bot": 0}
     assert snap["thermal_c"] == 61.5 and snap["thermal_hold"] is False
     assert snap["gate_open"] is False and snap["yields"] == 0 and snap["pause_ms"] == []
@@ -345,3 +346,94 @@ async def test_power_alarm_never_holds_interactive(mode):
     assert snap["interactive_holds"] == 0 and snap["interactive_hold_ms"] == []
     assert snap["power_hold"] is True and not bg.done()
     bg.cancel()
+
+
+@aio
+async def test_voice_hint_expires_after_ttl():
+    clock = FakeClock()
+    s = LaneScheduler(clock=clock, voice_hint_ttl_s=15.0)
+    s.set_voice_hint(True)
+    assert s.gate_open is False
+    clock.now += 15.01
+    assert s.gate_open is True and s.snapshot()["voice_hint"] is False
+
+
+@aio
+async def test_voice_admit_clears_hint_and_release_starts_cooldown():
+    clock = FakeClock()
+    s = LaneScheduler(clock=clock, bg_cooldown_s=1.0)
+    s.set_voice_hint(True)
+    v = await s.admit(Lane.VOICE_RT, "main")
+    assert s.snapshot()["voice_hint"] is False
+    s.release(v)
+    snap = s.snapshot()
+    assert snap["gate_open"] is False and snap["voice_cooldown"] is True
+    clock.now += 1.01
+    assert s.gate_open is True and s.snapshot()["voice_cooldown"] is False
+
+
+@aio
+async def test_cooldown_waits_for_last_voice_ticket():
+    clock = FakeClock()
+    s = LaneScheduler(clock=clock, bg_cooldown_s=1.0)
+    a = await s.admit(Lane.VOICE_RT, "main")
+    b = await s.admit(Lane.VOICE_RT, "router")
+    s.release(a)
+    clock.now += 5.0
+    assert s.snapshot()["voice_cooldown"] is False and s.gate_open is False   # b still active
+    s.release(b)
+    assert s.snapshot()["voice_cooldown"] is True
+
+
+@aio
+async def test_bg_admitted_after_cooldown_elapses():
+    s = LaneScheduler(bg_cooldown_s=0.15)
+    v = await s.admit(Lane.VOICE_RT, "main")
+    s.release(v)
+    task = asyncio.create_task(s.admit(Lane.BG_BOT, "vlm"))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    await asyncio.wait_for(task, 0.5)
+
+
+@aio
+async def test_nonpositive_cooldown_is_off():
+    for cd in (0.0, -1.0):
+        s = LaneScheduler(bg_cooldown_s=cd)
+        v = await s.admit(Lane.VOICE_RT, "main")
+        s.release(v)
+        assert s.gate_open is True and s.snapshot()["voice_cooldown"] is False
+
+
+@aio
+async def test_bg_on_other_engine_yields_at_next_token_when_voice_pending():
+    s = LaneScheduler()
+    bg = await s.admit(Lane.BG_BOT, "vlm")
+    assert s.on_tokens(bg, 3) is SliceDecision.CONTINUE
+    s.set_voice_hint(True)
+    assert s.on_tokens(bg, 1) is SliceDecision.YIELD
+
+
+@aio
+async def test_hint_and_cooldown_never_hold_interactive():
+    s = LaneScheduler(bg_cooldown_s=5.0)
+    s.set_voice_hint(True)
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+    v = await s.admit(Lane.VOICE_RT, "main")
+    s.release(v)
+    await asyncio.wait_for(s.admit(Lane.OMNI_INTERACTIVE, "vlm"), 0.1)
+
+
+@aio
+async def test_voice_pending_yield_measured_from_voice_not_earlier_thermal_close():
+    clock = FakeClock()
+    temp = [50.0]
+    s = LaneScheduler(clock=clock, temp_c=lambda: temp[0], thermal_limit_c=78.0)
+    bg = await s.admit(Lane.BG_BOT, "vlm")
+    temp[0] = 90.0
+    assert s.gate_open is False
+    clock.now += 5.0
+    s.set_voice_hint(True)
+    clock.now += 0.02
+    assert s.on_tokens(bg, 16) is SliceDecision.YIELD
+    assert s.snapshot()["pause_ms"] == [pytest.approx(20.0)]

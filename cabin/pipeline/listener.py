@@ -38,6 +38,7 @@ from .echo import EchoGate
 from .frontend import aic_config_summary, build_frontend
 from .stt_parakeet_service import ParakeetCppSTTService
 from .stt_transcribe import TranscribeCppSTTService
+from .voice_hint import VoiceHintTap, trt_hint_sender
 from .wake_gate import WakeDetectedFrame, WakeRejectedFrame
 
 log = logging.getLogger("pipeline.listener")
@@ -157,9 +158,11 @@ class EngineBridge(FrameProcessor):
     """Last processor: turns speech and transcript frames into engine calls."""
 
     def __init__(self, engine: ListenerEngine, *, final_timeout_s: float = FINAL_TIMEOUT_S,
-                 short_noise_guard_s: float = 0.0, clock=time.monotonic, **kwargs) -> None:
+                 short_noise_guard_s: float = 0.0, clock=time.monotonic,
+                 on_dropped: Callable[[], None] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._engine = engine
+        self._on_dropped = on_dropped
         self._final_timeout_s = final_timeout_s
         self._short_noise_guard_s = max(0.0, float(short_noise_guard_s))
         self._clock = clock
@@ -246,7 +249,7 @@ class EngineBridge(FrameProcessor):
             if used:
                 return
         if len(re.sub(r"[^\w]", "", text)) < 2:
-            self._engine.voice_dropped()
+            self._dropped()
             used = False
         elif self._short_noise_guard_s > 0:
             orch = getattr(self._engine, "orchestrator", None)
@@ -263,7 +266,7 @@ class EngineBridge(FrameProcessor):
                 min_speech_s=self._short_noise_guard_s,
             ):
                 log.info("dropped short AIC noise turn (%s s): %r", round(self._speech_s or 0.0, 2), text)
-                self._engine.voice_dropped()
+                self._dropped()
                 used = False
             else:
                 used = self._engine.voice_respond(text) is not False
@@ -276,8 +279,21 @@ class EngineBridge(FrameProcessor):
         self._stopped_at = self._speech_end_at = None
         if getattr(self._engine, "barge_holding", False):
             self._engine.voice_barge_final("", self._speech_s)      # not for us: the paused reply continues
+            self._notify_dropped()
             return
+        self._dropped()
+
+    def _dropped(self) -> None:
         self._engine.voice_dropped()
+        self._notify_dropped()
+
+    def _notify_dropped(self) -> None:
+        if self._on_dropped is None:
+            return
+        try:
+            self._on_dropped()
+        except Exception:
+            log.exception("dropped-utterance callback failed")
 
     def _arm_timeout(self) -> None:
         self._cancel_timeout()
@@ -293,7 +309,7 @@ class EngineBridge(FrameProcessor):
         self._timeout = None
         self._stopped_at = self._speech_end_at = None
         log.info("no final transcript within %.1fs", self._final_timeout_s)
-        self._engine.voice_dropped()
+        self._dropped()
 
 
 class ErrorLogger(BaseObserver):
@@ -477,11 +493,14 @@ def build_listener(settings: Settings, engine: ListenerEngine, *,
         front = build_frontend(settings, **fe_kwargs)
         aic = aic_config_summary(settings)
         noise_guard_s = settings.num("AIC_SHORT_NOISE_GUARD_S", DEFAULT_SHORT_NOISE_GUARD_S) if aic["aic_enabled"] else 0.0
+        hint = trt_hint_sender(settings)
+        hint_tap = VoiceHintTap(hint) if hint is not None else None
         source, bridge = EngineAudioSource(), EngineBridge(engine, final_timeout_s=final_timeout_s,
-                                                           short_noise_guard_s=noise_guard_s)
+                                                           short_noise_guard_s=noise_guard_s,
+                                                           on_dropped=hint_tap.release if hint_tap else None)
         gate = EchoGate(accepting=getattr(engine, "accepting_turns", None),
                         sensitivity=settings.num("VAD_SENSITIVITY", 0.6))
-        pipeline = Pipeline([source, *front.before_stt, gate, *front.pre_stt_enhance, stt, *front.after_stt, bridge])
+        pipeline = Pipeline([source, *front.before_stt, gate, *([hint_tap] if hint_tap else []), *front.pre_stt_enhance, stt, *front.after_stt, bridge])
         params = PipelineParams(audio_in_sample_rate=SAMPLE_RATE, enable_metrics=False, enable_heartbeats=True,
                                 heartbeats_period_secs=HEARTBEAT_PERIOD_S, heartbeats_monitor_secs=HEARTBEAT_MONITOR_S)
         worker = PipelineWorker(pipeline, params=params, observers=[ErrorLogger(), *front.observers], cancel_on_idle_timeout=False,

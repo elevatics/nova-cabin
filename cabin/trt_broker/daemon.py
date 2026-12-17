@@ -358,6 +358,8 @@ async def _serve(cfg, engines: dict[str, Engine], sampler) -> int:
             thermal_limit_c=cfg.num("TRT_THERMAL_LIMIT_C", 78.0),
             interactive_hold=cfg.get("TRT_INTERACTIVE_HOLD", "prefill").lower(),
             interactive_hold_max_s=cfg.num("TRT_INTERACTIVE_HOLD_MAX_MS", 2000.0) / 1000.0,
+            bg_cooldown_s=cfg.num("TRT_BG_COOLDOWN_MS", 1000.0) / 1000.0,
+            voice_hint_ttl_s=cfg.num("TRT_VOICE_HINT_TTL_MS", 15000.0) / 1000.0,
             **extra,
         )
     except ValueError as e:

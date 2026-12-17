@@ -166,3 +166,86 @@ def test_warm_prefix_survives_tool_call_only_replies(monkeypatch):
     assert second[2]["tool_calls"][0]["function"]["name"] == "navigate_to"
     assert second[3] == {"role": "tool", "tool_call_id": "call_a", "content": '{"ok": true}'}
     assert second[4]["role"] == "user"
+
+
+def _spy_hints(monkeypatch) -> list[bool]:
+    calls: list[bool] = []
+
+    async def record(self, active):
+        calls.append(active)
+
+    monkeypatch.setattr(bench.TrtClient, "voice_hint", record)
+    return calls
+
+
+def test_ttft_realistic_mode_reports_and_hints(tmp_path, monkeypatch):
+    calls = _spy_hints(monkeypatch)
+    out = tmp_path / "t.json"
+    rc = bench.main(["ttft", "--fake", "--reps", "3", "--hint-lead-ms", "5", "--gap-ms", "5", "--out", str(out)])
+    m = json.loads(out.read_text())["metrics"]
+    assert rc == 0
+    assert m["hint_lead_ms"] == 5 and m["gap_ms"] == 5
+    assert calls == [True, True, True]
+
+
+def test_ttft_default_mode_sends_no_hint(tmp_path, monkeypatch):
+    calls = _spy_hints(monkeypatch)
+    out = tmp_path / "t.json"
+    rc = bench.main(["ttft", "--fake", "--reps", "3", "--out", str(out)])
+    m = json.loads(out.read_text())["metrics"]
+    assert rc == 0
+    assert calls == []
+    assert m["hint_lead_ms"] == 0 and m["gap_ms"] == 0
+
+
+def _preempt_once(monkeypatch):
+    real = bench._timed_request
+    state = {"raised": 0, "calls": 0}
+
+    async def flaky(client, model, *, lane="voice_rt"):
+        state["calls"] += 1
+        if state["raised"] == 0 and state["calls"] == 2:
+            state["raised"] += 1
+            raise bench.TrtError("preempted", "yielded to voice")
+        return await real(client, model, lane=lane)
+
+    monkeypatch.setattr(bench, "_timed_request", flaky)
+    return state
+
+
+def test_ttft_background_lane_retries_preempted_reps(tmp_path, monkeypatch):
+    state = _preempt_once(monkeypatch)
+    rc = bench.main(["ttft", "--fake", "--reps", "3", "--lane", "bg_bot", "--out", str(tmp_path / "t.json")])
+    m = json.loads((tmp_path / "t.json").read_text())["metrics"]
+    assert rc == 0 and state["raised"] == 1
+    assert m["preempted"] == 1 and m["reps"] == 3
+
+
+def test_ttft_voice_lane_reports_zero_preempted_and_propagates_errors(tmp_path, monkeypatch):
+    bench.main(["ttft", "--fake", "--reps", "1", "--out", str(tmp_path / "t.json")])
+    assert json.loads((tmp_path / "t.json").read_text())["metrics"]["preempted"] == 0
+    _preempt_once(monkeypatch)
+    rc = bench.main(["ttft", "--fake", "--reps", "3", "--out", str(tmp_path / "v.json")])
+    assert rc != 0 and not (tmp_path / "v.json").exists()
+
+
+def test_ttft_preemption_on_a_measured_rep_keeps_rep_count(tmp_path, monkeypatch):
+    real = bench._timed_request
+    state = {"calls": 0, "raised": 0}
+    samples: list[tuple] = []
+
+    async def flaky(client, model, *, lane="voice_rt"):
+        state["calls"] += 1
+        if state["calls"] == bench.WARM_REQUESTS + 2 and not state["raised"]:
+            state["raised"] += 1
+            raise bench.TrtError("preempted", "yielded to voice")
+        r = await real(client, model, lane=lane)
+        if state["calls"] > bench.WARM_REQUESTS:
+            samples.append(r)
+        return r
+
+    monkeypatch.setattr(bench, "_timed_request", flaky)
+    rc = bench.main(["ttft", "--fake", "--reps", "3", "--lane", "bg_bot", "--out", str(tmp_path / "t.json")])
+    m = json.loads((tmp_path / "t.json").read_text())["metrics"]
+    assert rc == 0 and state["raised"] == 1
+    assert m["preempted"] == 1 and m["reps"] == 3 and len(samples) == 3

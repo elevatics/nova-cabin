@@ -58,6 +58,8 @@ class LaneScheduler:
         interactive_hold: str = "prefill",
         interactive_hold_max_s: float = 2.0,
         power_alarm: Callable[[], bool] = lambda: False,
+        bg_cooldown_s: float = 0.0,
+        voice_hint_ttl_s: float = 15.0,
     ) -> None:
         if interactive_hold not in HOLD_MODES:
             raise ValueError(f"interactive_hold must be one of {HOLD_MODES}, got {interactive_hold!r}")
@@ -76,10 +78,15 @@ class LaneScheduler:
         self._waiting_interactive = 0
         self._interactive_holds = 0
         self._interactive_hold_ms: deque[float] = deque(maxlen=_PAUSE_HISTORY)
+        self._bg_cooldown_s = bg_cooldown_s
+        self._hint_ttl_s = voice_hint_ttl_s
         self._voice_hint = False
+        self._hint_at = 0.0
+        self._voice_released_at: float | None = None
         self._thermal_hold = False
         self._last_temp: float | None = None
         self._closed_at: float | None = None
+        self._voice_pending_since: float | None = None
         self._yields = 0
         self._pause_ms: deque[float] = deque(maxlen=_PAUSE_HISTORY)
         self._changed = asyncio.Event()
@@ -106,10 +113,31 @@ class LaneScheduler:
     def _voice_active(self) -> bool:
         return any(t.lane is Lane.VOICE_RT for t in self._active.values())
 
+    def _hint_live(self) -> bool:
+        if self._voice_hint and self._clock() - self._hint_at >= self._hint_ttl_s:
+            self._voice_hint = False
+        return self._voice_hint
+
+    def _cooldown_live(self) -> bool:
+        return (
+            self._bg_cooldown_s > 0
+            and not self._voice_active()
+            and self._voice_released_at is not None
+            and self._clock() - self._voice_released_at < self._bg_cooldown_s
+        )
+
+    def _voice_pending(self) -> bool:
+        return self._voice_active() or self._hint_live() or self._cooldown_live()
+
     def _refresh(self) -> bool:
         self._sample_thermal()
         self._sample_power()
-        open_ = not (self._voice_active() or self._voice_hint or self._thermal_hold or self._power_hold)
+        pending = self._voice_pending()
+        if not pending:
+            self._voice_pending_since = None
+        elif self._voice_pending_since is None:
+            self._voice_pending_since = self._clock()
+        open_ = not (pending or self._thermal_hold or self._power_hold)
         if open_:
             self._closed_at = None
         elif self._closed_at is None:
@@ -172,12 +200,16 @@ class LaneScheduler:
             await self._wait_interactive()
         ticket = Ticket(next(self._ids), lane, engine, native_pause, self._clock())
         self._active[ticket.id] = ticket
+        if lane is Lane.VOICE_RT:
+            self._voice_hint = False
         self._refresh()
         return ticket
 
     def release(self, ticket: Ticket) -> None:
         if self._active.pop(ticket.id, None) is None:
             return
+        if ticket.lane is Lane.VOICE_RT and not self._voice_active():
+            self._voice_released_at = self._clock()
         self._refresh()
         self._notify()
 
@@ -190,6 +222,8 @@ class LaneScheduler:
 
     def set_voice_hint(self, active: bool) -> None:
         self._voice_hint = active
+        if active:
+            self._hint_at = self._clock()
         self._refresh()
         self._notify()
 
@@ -202,9 +236,12 @@ class LaneScheduler:
         same_engine = [t.admitted_at for t in self._active.values()
                        if t.lane is Lane.VOICE_RT and t.engine == ticket.engine]
         crossed = ticket.tokens // self._slice > before
-        if gate_open or not (same_engine or crossed):
+        if gate_open:
             return SliceDecision.CONTINUE
-        causes = [c for c in (self._closed_at, max(same_engine, default=None)) if c is not None]
+        if not (self._voice_pending() or same_engine or crossed):
+            return SliceDecision.CONTINUE
+        gate_cause = self._voice_pending_since if self._voice_pending() else self._closed_at
+        causes = [c for c in (gate_cause, max(same_engine, default=None)) if c is not None]
         self._yields += 1
         self._pause_ms.append((self._clock() - max(causes)) * 1000.0)
         return SliceDecision.YIELD
@@ -221,7 +258,8 @@ class LaneScheduler:
             "interactive_holds": self._interactive_holds,
             "interactive_hold_ms": list(self._interactive_hold_ms),
             "gate_open": gate_open,
-            "voice_hint": self._voice_hint,
+            "voice_hint": self._hint_live(),
+            "voice_cooldown": self._cooldown_live(),
             "thermal_c": self._last_temp,
             "thermal_hold": self._thermal_hold,
             "power_hold": self._power_hold,

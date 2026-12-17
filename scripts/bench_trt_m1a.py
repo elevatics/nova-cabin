@@ -152,23 +152,45 @@ def load_warm_prefix(path: Path = WARM_PREFIX_PATH) -> tuple[str, list[dict], li
     return data["system"], data["tools"], data["queries"]
 
 
-async def run_ttft(sock: str, model: str, reps: int, *, lane: str = "voice_rt") -> dict[str, Any]:
+async def run_ttft(sock: str, model: str, reps: int, *, lane: str = "voice_rt",
+                   hint_lead_ms: float = 0.0, gap_ms: float = 0.0) -> dict[str, Any]:
     client = TrtClient(sock)
+    preempted = 0
+
+    async def request() -> tuple[float, float, int]:
+        # A background lane yields to voice by design; the daemon holds re-admission while voice is pending.
+        nonlocal preempted
+        while True:
+            try:
+                return await _timed_request(client, model, lane=lane)
+            except TrtError as e:
+                if lane == "voice_rt" or e.code != "preempted":
+                    raise
+                preempted += 1
+
     for _ in range(WARM_REQUESTS):
-        await _timed_request(client, model, lane=lane)
+        await request()
     before = await client.stats()
     ttfts: list[float] = []
     rates: list[float] = []
     for _ in range(reps):
-        ttft, tok_s, _tokens = await _timed_request(client, model, lane=lane)
+        if hint_lead_ms > 0:
+            await client.voice_hint(True)
+            await asyncio.sleep(hint_lead_ms / 1000.0)
+        ttft, tok_s, _tokens = await request()
         ttfts.append(ttft)
         rates.append(tok_s)
+        if gap_ms > 0:
+            await asyncio.sleep(gap_ms / 1000.0)
     after = await client.stats()
     return {
         "model": model,
         "lane": lane,
         "reps": reps,
         "warm_requests": WARM_REQUESTS,
+        "hint_lead_ms": hint_lead_ms,
+        "gap_ms": gap_ms,
+        "preempted": preempted,
         "ttft_p50_ms": percentile(ttfts, 50.0),
         "ttft_p95_ms": percentile(ttfts, 95.0),
         "decode_tok_s_p50": percentile(rates, 50.0),
@@ -306,7 +328,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
 async def _dispatch(args: argparse.Namespace, sock: str) -> dict[str, Any]:
     if args.cmd == "ttft":
-        return await run_ttft(sock, args.model, args.reps, lane=args.lane)
+        return await run_ttft(sock, args.model, args.reps, lane=args.lane,
+                              hint_lead_ms=args.hint_lead_ms, gap_ms=args.gap_ms)
     if args.cmd == "warm-prefix":
         return await run_warm_prefix(sock, args.model, lane=args.lane)
     return await run_pause(sock, args.model)
@@ -319,6 +342,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="main")
     ap.add_argument("--lane", choices=LANES, default="voice_rt", help="scheduler lane for ttft and warm-prefix")
     ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--hint-lead-ms", type=float, default=0.0,
+                    help="send a speech-start hint this long before each measured request")
+    ap.add_argument("--gap-ms", type=float, default=0.0, help="idle this long after each measured request")
     ap.add_argument("--baseline-mb", type=float, default=None, help="RAM used with the daemon stopped, for the delta")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--fake", action="store_true", help="run against an in-process scripted daemon")

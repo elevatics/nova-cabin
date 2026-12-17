@@ -472,6 +472,23 @@ def test_serve_exits_nonzero_when_socket_path_is_not_a_socket(tmp_path, capsys):
     assert path.read_text() == "precious"
 
 
+def test_serve_passes_cooldown_and_hint_ttl(tmp_path, monkeypatch):
+    seen = {}
+
+    class Recorder(daemon_mod.LaneScheduler):
+        def __init__(self, **kw):
+            seen.update(kw)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(daemon_mod, "LaneScheduler", Recorder)
+    path = tmp_path / "d.sock"
+    path.write_text("x")
+    cfg = Settings({"TRT_DAEMON_SOCK": str(path), "TRT_BG_COOLDOWN_MS": "250", "TRT_VOICE_HINT_TTL_MS": "4000"})
+    rc = asyncio.run(daemon_mod._serve(cfg, {"main": FakeEngine("main")}, None))
+    assert rc == 2
+    assert seen["bg_cooldown_s"] == 0.25 and seen["voice_hint_ttl_s"] == 4.0
+
+
 def test_serve_rejects_invalid_interactive_hold_cleanly(tmp_path, capsys):
     cfg = Settings({"TRT_DAEMON_SOCK": str(tmp_path / "d.sock"), "TRT_INTERACTIVE_HOLD": "sometimes"})
     rc = asyncio.run(daemon_mod._serve(cfg, {"main": FakeEngine("main")}, None))

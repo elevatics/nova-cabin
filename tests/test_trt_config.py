@@ -44,3 +44,13 @@ def test_cache_dir_default_and_override(tmp_path):
 def test_pii_bypass_for_trt():
     assert bypass_pii_for_endpoint("trt_edgellm", "http://nova-trt/v1") is True
     assert bypass_pii_for_endpoint("openrouter", "https://openrouter.ai/api/v1") is False
+
+
+def test_process_environment_overrides_daemon_gate_settings(tmp_path, monkeypatch):
+    env_file = tmp_path / "min.env"
+    env_file.write_text("LLM_PROVIDER=trt_edgellm\n")
+    monkeypatch.setenv("TRT_BG_COOLDOWN_MS", "0")
+    monkeypatch.setenv("TRT_VOICE_HINT_TTL_MS", "2500")
+    cfg = Settings.load(env_file)
+    assert cfg.get("TRT_BG_COOLDOWN_MS") == "0"
+    assert cfg.get("TRT_VOICE_HINT_TTL_MS") == "2500"

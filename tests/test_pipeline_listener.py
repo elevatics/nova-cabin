@@ -412,3 +412,100 @@ def test_voice_turn_reaches_the_model_and_speaks_its_reply(brain):
     rig_run(go())
     assert said(rig) == ["Good morning to you."] and rig.messages[0]["content"] == "good morning"
     assert eng.state == "idle" and len(rig.llm.seen) == 1
+
+
+# ── dropped-utterance callback ──────────────────────────────────────────────────────
+
+@aio
+async def test_dropped_callback_fires_once_for_wake_word_missing(fake):
+    fake.scripts = [["what", "is", "the", "weather"]]
+    dropped = []
+    await run_bridge(FakeEngine(), utterance(), wake="hey nova", on_dropped=lambda: dropped.append(1))
+    assert dropped == [1]
+
+
+@aio
+async def test_dropped_callback_fires_once_for_bare_wake_word(fake):
+    fake.scripts = [["hey", "nova"]]
+    dropped = []
+    await run_bridge(FakeEngine(), utterance(), wake="hey nova", on_dropped=lambda: dropped.append(1))
+    assert dropped == [1]
+
+
+@aio
+async def test_dropped_callback_fires_once_for_short_final(fake):
+    fake.scripts = [["a"]]
+    dropped = []
+    await run_bridge(FakeEngine(), utterance(), on_dropped=lambda: dropped.append(1))
+    assert dropped == [1]
+
+
+@aio
+async def test_dropped_callback_fires_once_for_final_timeout(fake):
+    fake.scripts = [[]]
+    dropped = []
+    await run_bridge(FakeEngine(), [*utterance(), SleepFrame(0.3)], final_timeout_s=0.1,
+                     on_dropped=lambda: dropped.append(1))
+    assert dropped == [1]
+
+
+@aio
+async def test_dropped_callback_fires_once_for_short_noise_turn(fake):
+    fake.scripts = [["oh"]]
+    dropped = []
+    eng = FakeEngine()
+    await run_bridge(eng, utterance(), short_noise_guard_s=5.0, on_dropped=lambda: dropped.append(1))
+    assert eng.responded == [] and dropped == [1]
+
+
+@aio
+async def test_dropped_callback_not_fired_for_an_accepted_turn(fake):
+    fake.scripts = [["turn", "the", "heat", "up"]]
+    dropped = []
+    eng = FakeEngine()
+    await run_bridge(eng, utterance(), on_dropped=lambda: dropped.append(1))
+    assert eng.responded == ["turn the heat up"] and dropped == []
+
+
+@aio
+async def test_dropped_callback_failure_does_not_break_the_bridge(fake):
+    fake.scripts = [["a"]]
+    eng = FakeEngine()
+
+    def boom():
+        raise RuntimeError("x")
+    await run_bridge(eng, utterance(), on_dropped=boom)
+    assert eng.state == "idle"
+
+
+# ── voice hint wiring ───────────────────────────────────────────────────────────────
+
+def _built_processors(monkeypatch, **env):
+    from pipecat.pipeline.pipeline import Pipeline
+    seen = []
+
+    def spy(processors, *a, **kw):
+        seen.append(list(processors))
+        return Pipeline(processors, *a, **kw)
+
+    monkeypatch.setattr(lm, "Pipeline", spy)
+    monkeypatch.setattr(lm, "build_frontend", lambda s, wake_required=None: Frontend())
+    listener = build_listener(Settings({"NEMOTRON_MODEL": "/m.gguf", **env}), FakeEngine())
+    assert listener is not None
+    return listener, seen[0]
+
+
+def test_voice_hint_tap_follows_the_echo_gate_with_the_trt_provider(monkeypatch):
+    from cabin.pipeline.echo import EchoGate
+    from cabin.pipeline.voice_hint import VoiceHintTap
+    listener, procs = _built_processors(monkeypatch, LLM_PROVIDER="trt_edgellm")
+    i = next(n for n, p in enumerate(procs) if isinstance(p, EchoGate))
+    assert isinstance(procs[i + 1], VoiceHintTap)
+    assert listener.bridge._on_dropped == procs[i + 1].release
+
+
+def test_no_voice_hint_tap_with_another_provider(monkeypatch):
+    from cabin.pipeline.voice_hint import VoiceHintTap
+    listener, procs = _built_processors(monkeypatch, LLM_PROVIDER="openrouter")
+    assert not any(isinstance(p, VoiceHintTap) for p in procs)
+    assert listener.bridge._on_dropped is None
