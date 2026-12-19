@@ -153,3 +153,28 @@ def test_cant_with_tool_calls_does_not_silence_next_round(brain):
     rig = _rig(brain, CantAndCall())
     run(rig.turn("find a coffee shop"))
     assert "Here is what I found nearby." in " ".join(said(rig))
+
+
+class _Recording(TextOnly):
+    def __init__(self):
+        super().__init__()
+        self.reqs = []
+
+    async def stream(self, messages, tools):
+        self.reqs.append(json.dumps(messages))
+        async for ev in super().stream(messages, tools):
+            yield ev
+
+
+def test_nudge_reaches_the_model_with_the_static_prefix(brain):
+    from cabin.prompt_prefix import LIVE_OPEN
+    rig = _rig(brain, _Recording(), LLM_PROVIDER="trt_edgellm")
+    run(rig.turn("find a pharmacy"))
+    reqs = rig.llm.reqs
+    assert NUDGE not in reqs[0] and NUDGE in reqs[1]
+    assert all(NUDGE not in json.dumps(m) for m in rig.eng.messages)
+    users = [m for m in rig.eng.messages if m["role"] == "user"]
+    assert len(users) == 1 and users[0]["content"].count(LIVE_OPEN) == 1
+    first = json.loads(reqs[0])
+    second = json.loads(reqs[1])
+    assert [json.dumps(m) for m in second[:len(first)]] == [json.dumps(m) for m in first]

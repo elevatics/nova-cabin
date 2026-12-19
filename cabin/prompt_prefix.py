@@ -94,26 +94,43 @@ def attach_live_context(messages: list[dict], live: str) -> list[dict]:
     return out
 
 
-def seal_live_context(messages: list[dict], live: str) -> None:
-    """Write the live block into the history's last user message, once; a message that has one keeps it."""
+def seal_live_context(messages: list[dict], live: str) -> bool:
+    """Write the live block into the history's last user message, once; a message that has one keeps it.
+
+    True when this call wrote the block."""
     if not live:
-        return
+        return False
     i = _last_user(messages)
     if i < 0:
         messages.append({"role": "user", "content": _block(live)})
     elif not has_live_context(messages[i].get("content")):
         messages[i]["content"] = _with_block(messages[i].get("content"), live)
+    else:
+        return False
+    return True
+
+
+def hint_note(hint: str, sealed: str | None) -> list[dict]:
+    """The one-off message that carries a hint the turn's sealed block does not: a new hint, or a changed one.
+
+    It goes after the history in the request only and is never stored."""
+    return [{"role": "user", "content": hint}] if hint and hint != sealed else []
 
 
 def canonical_tool_turns(messages: list[dict]) -> list[dict]:
-    """The history with every assistant tool-call message in the shape the engine stores it (``content`` present).
+    """The history with every assistant tool-call message in the shape the engine stores it: ``content`` present,
+    calls as ``id``, ``type``, ``function`` (``name``, ``arguments``) in that order.
 
-    The pipeline's context writes such a message without ``content`` during the turn, and the turn's end rewrites it
-    with ``content: null``; sending the one shape both times keeps the next request an extension of this one."""
+    The pipeline's context writes such a message in another shape during the turn; sending one shape every time keeps
+    the next request an extension of this one."""
     out = []
     for m in messages:
-        if m.get("role") == "assistant" and m.get("tool_calls") and "content" not in m:
-            m = {"role": "assistant", "content": None, **{k: v for k, v in m.items() if k != "role"}}
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            rest = {k: v for k, v in m.items() if k not in ("role", "content", "tool_calls")}
+            calls = [{"id": c.get("id"), "type": "function",
+                      "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}}
+                     for c in m["tool_calls"]]
+            m = {"role": "assistant", "content": m.get("content"), "tool_calls": calls, **rest}
         out.append(m)
     return out
 

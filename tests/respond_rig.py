@@ -24,6 +24,7 @@ from cabin.audio import TTS_SR
 from cabin.brain import Planner
 from cabin.config import Settings
 from cabin.engine import Engine
+from cabin.prompt_prefix import static_prefix_enabled
 from cabin.tts import Speech, estimate_words
 
 # The newest increment of docs/plan-llm-pipeline.md the Pipecat loop implements.
@@ -315,6 +316,9 @@ class PipecatRig(Rig):
                                   on_error=self.turn_loop.failed, settings=CabinLLMService.Settings(model="fake-model"))
             svc._client = ScriptedClient(llm)
             self.turn_loop.llm = svc
+            if static_prefix_enabled(eng.cfg):
+                svc._live_factory = self.turn_loop.live
+                self.turn_loop.bind_static_prefix()
 
     async def ready(self):
         if self.turn_loop is None or self.speaker is not None:

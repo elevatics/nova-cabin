@@ -78,12 +78,15 @@ class RoundBudget:
         return inferences >= self.limit
 
 
-def normalise_history(messages: list[dict], rounds: list[list[str]]) -> None:
+def normalise_history(messages: list[dict], rounds: list[list[str]], keep_text: bool = True) -> None:
     """Rewrite the turn's tool messages into the engine loop's shape, in place (the list is the live context).
 
     The context aggregator stores a round that called tools as the round's text, then one assistant message per
     call, each followed by its result. The engine loop stores one assistant message per round (the text, or None,
-    with every call of the round) and then the results in call order. ``rounds`` lists the call ids of each round."""
+    with every call of the round) and then the results in call order. ``rounds`` lists the call ids of each round.
+
+    The words a round spoke before its calls are not in the context while the turn runs; ``keep_text=False`` drops them
+    from the stored history too, so the history is the same before and after the turn ends."""
     for ids in rounds:
         wanted = set(ids)
         at = [i for i, m in enumerate(messages)
@@ -102,7 +105,7 @@ def normalise_history(messages: list[dict], rounds: list[list[str]]) -> None:
         before = messages[first - 1] if first else None
         if (before and before.get("role") == "assistant" and not before.get("tool_calls")
                 and isinstance(before.get("content"), str) and not before["content"].endswith(INTERRUPTED)):
-            content, lead = before["content"], first - 1
+            content, lead = (before["content"] if keep_text else None), first - 1
         merged = {"role": "assistant", "content": content,
                   "tool_calls": [{"id": i, "type": "function", "function": by_id[i]["function"]} for i in ids]}
         drop = set(at) | set(results.values()) | {lead}

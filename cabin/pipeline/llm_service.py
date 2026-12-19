@@ -44,7 +44,7 @@ from pipecat.services.openrouter.llm import OpenRouterLLMService
 
 from ..config import Settings
 from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
-from ..prompt_prefix import attach_live_context, canonical_tool_turns, seal_live_context
+from ..prompt_prefix import attach_live_context, canonical_tool_turns, hint_note, seal_live_context
 from ..think_filter import ThinkStripper
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import shared_trt_async_http_client
@@ -182,6 +182,9 @@ class CabinLLMMixin:
                  **kwargs) -> None:
         self._system_factory = system
         self._live_factory = live
+        self.hint_source: Callable[[], str] | None = None      # the turn's current hint (static prefix only)
+        self.rounds_source: Callable[[], list] | None = None   # the turn's tool-call ids per round (static prefix only)
+        self._sealed_hint: str | None = None
         self._model_source = model_source
         self.on_error = on_error
         self.health_bus = health_bus  # bus that gets ``runtime.health`` when another model answers
@@ -224,7 +227,9 @@ class CabinLLMMixin:
                 messages.insert(0, system)
             params["messages"] = messages
         if self._live_factory is not None and params.get("messages"):
-            params["messages"] = attach_live_context(canonical_tool_turns(params["messages"]), self._live_factory())
+            hint = self.hint_source() if self.hint_source is not None else ""
+            params["messages"] = [*attach_live_context(canonical_tool_turns(params["messages"]), self._live_factory()),
+                                  *hint_note(hint, self._sealed_hint if self.hint_source is not None else hint)]
         if params.get("messages") and not self._bypass_pii:
             params["messages"] = get_redactor().redact_messages(list(params["messages"]))
         return params
@@ -295,7 +300,11 @@ class CabinLLMMixin:
         self.inference_count += 1
         self._served_reported = False
         if self._live_factory is not None:
-            seal_live_context(context.messages, self._live_factory())
+            if self.rounds_source is not None:
+                from .tool_handlers import normalise_history
+                normalise_history(context.messages, self.rounds_source(), keep_text=False)
+            if seal_live_context(context.messages, self._live_factory()) and self.hint_source is not None:
+                self._sealed_hint = self.hint_source()
         if self.deadline is not None and time.monotonic() >= self.deadline:
             self.deadline_hit = True
             return _NormalisedStream(None)

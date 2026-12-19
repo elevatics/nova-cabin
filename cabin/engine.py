@@ -48,7 +48,7 @@ from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
 from .services.maps import Maps
-from .prompt_prefix import prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
+from .prompt_prefix import hint_note, prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
 from .orchestra import OFFLINE_LINE, OFFLINE_REPEAT_S, is_ambiguous_failure, is_connection_error
 from .stt import make_stt
 from .telemetry import genai, otel
@@ -164,6 +164,7 @@ class Engine:
         self.planner = None
         self.memory = None
         self._primer_task: asyncio.Task | None = None
+        self._sealed_hint: str | None = None
         # shutdown seam: plugins append ``async fn() -> None``; stop() awaits them in reverse order
         self.closers: list[Callable[[], Awaitable[None]]] = []
         self._level_tick = 0
@@ -1533,10 +1534,12 @@ class Engine:
         """The messages of one model request.
 
         With the static prefix the turn's live block is written into its user message by the first request and stays
-        there, so the history is exactly what was sent and the next request extends this one."""
+        there, so the history is exactly what was sent and the next request extends this one. A hint that changes
+        later in the turn (the tool-call nudge) goes after the history in this request only."""
         if self._static_prefix():
-            seal_live_context(self.messages, self._live_context(hint))
-            return [self._static_system(), *self.messages]
+            if seal_live_context(self.messages, self._live_context(hint)):
+                self._sealed_hint = hint
+            return [self._static_system(), *self.messages, *hint_note(hint, self._sealed_hint)]
         return [self._system(hint), *self.messages]
 
     def _trim_history(self) -> None:
@@ -1546,6 +1549,8 @@ class Engine:
         if self._static_prefix() and len(self.messages) <= cap + cap // 2:
             return
         self.messages = self.messages[-cap:]
+        if self._static_prefix():
+            self.fire_primer()
 
     def fire_primer(self) -> None:
         """Warm the daemon's cache with the static system message and tool list; never awaited by a turn."""

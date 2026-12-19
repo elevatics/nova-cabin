@@ -289,6 +289,12 @@ class BrainTurn:
         """The volatile state of the next inference, for the newest user message (static prefix only)."""
         return self.e._live_context(self._hint_text())
 
+    def bind_static_prefix(self) -> None:
+        """Static prefix: the service merges finished tool rounds into the stored shape before each request and sends
+        a hint that changed after the turn's block was written as a one-off message."""
+        self.llm.hint_source = self._hint_text
+        self.llm.rounds_source = lambda: self.rounds
+
     def _tool_schemas(self, schemas: list[dict]) -> list[dict]:
         return stable_tool_order(schemas) if static_prefix_enabled(self.e.cfg) else schemas
 
@@ -298,7 +304,10 @@ class BrainTurn:
         names = tool_names(self.e.tools.schemas)
         self.context.set_tools(tools_schema(self._tool_schemas(self.e.tools.schemas)) if names else NOT_GIVEN)
         self.runner.register(self.llm, [] if self.flows_own_handlers else [n for n in names if n not in self._bound])
+        changed = bool(self._bound) and names != self._bound
         self._bound = names
+        if changed and static_prefix_enabled(self.e.cfg):
+            self.e.fire_primer()
         self.llm.tool_cap = self.budget.limit
         self.llm.tools_ran = lambda: bool(self.outcomes)
         if self.after_bind is not None:
@@ -528,7 +537,7 @@ class BrainTurn:
             piped, e._level_tasks = e._level_tasks or [], None
             for t in piped:
                 t.cancel()
-            normalise_history(e.messages, self.rounds)
+            normalise_history(e.messages, self.rounds, keep_text=not static_prefix_enabled(e.cfg))
             IN_TURN.reset(mark)
             self._free.set()                        # before the state goes idle: what waits for the idle state may speak
             e._finish_turn(spans, turn_idx, card_before, cancelled)
@@ -560,6 +569,8 @@ def make_brain(engine) -> BrainTurn | None:
         log.info("no LLM provider configured; the engine loop answers")
         return None
     turn.llm = llm
+    if static_prefix_enabled(engine.cfg):
+        turn.bind_static_prefix()
     return turn
 
 

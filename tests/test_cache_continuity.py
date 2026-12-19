@@ -7,7 +7,7 @@ import json
 import logging
 
 import pytest
-from respond_rig import Rig, ScriptedLLM, call, make_rig, run, text
+from respond_rig import Rig, ScriptedLLM, call, calls, make_rig, run, text
 
 from cabin import tools as cabin_tools
 from cabin.config import Settings
@@ -27,7 +27,7 @@ def _tool(name):
 
 
 def _dump(messages):
-    return [json.dumps(m, sort_keys=True) for m in messages]
+    return [json.dumps(m) for m in messages]
 
 
 def _assert_extends(seen):
@@ -50,12 +50,21 @@ def _vary(monkeypatch, rig, n):
     veh.fix_state, veh.lat, veh.lon, veh.battery_pct = "fix", 49.0 + n, 16.0 + n, 80.0 - n
 
 
-def _script():
-    return ScriptedLLM([text("First.")], [call("get_x")], [text("Second.")], [text("Third.")])
+SCRIPTS = {
+    "single": lambda: ScriptedLLM([text("First.")], [call("get_x")], [text("Second.")], [text("Third.")]),
+    "preamble": lambda: ScriptedLLM([text("First.")], [text("Let me check. "), call("get_x")], [text("Second.")],
+                                    [text("Third.")]),
+    "parallel": lambda: ScriptedLLM([text("First.")], [calls(("get_x", {}), ("get_y", {}))], [text("Second.")],
+                                    [text("Third.")]),
+    "preamble_parallel": lambda: ScriptedLLM([text("First.")], [text("Checking. "), calls(("get_x", {}), ("get_y", {}))],
+                                             [text("Second.")], [text("Third.")]),
+    "two_rounds": lambda: ScriptedLLM([text("First.")], [call("get_x")], [call("get_y")], [text("Second.")],
+                                      [text("Third.")]),
+}
 
 
-def _drive(kind, monkeypatch):
-    rig = make_rig(kind, llm=_script(), schemas=[_tool("get_x")], LLM_PROVIDER="trt_edgellm")
+def _drive(kind, monkeypatch, script="single"):
+    rig = make_rig(kind, llm=SCRIPTS[script](), schemas=[_tool("get_x"), _tool("get_y")], LLM_PROVIDER="trt_edgellm")
     if kind == "pipecat":
         rig.turn_loop.llm._live_factory = rig.turn_loop.live
 
@@ -67,11 +76,12 @@ def _drive(kind, monkeypatch):
     return rig
 
 
+@pytest.mark.parametrize("script", list(SCRIPTS))
 @pytest.mark.parametrize("kind", ["engine", "pipecat"])
-def test_each_request_extends_the_previous_one(kind, monkeypatch):
-    rig = _drive(kind, monkeypatch)
+def test_each_request_extends_the_previous_one(kind, script, monkeypatch):
+    rig = _drive(kind, monkeypatch, script)
     seen = rig.llm.seen
-    assert len(seen) == 4
+    assert len(seen) == (5 if script == "two_rounds" else 4)
     _assert_extends(seen)
     _assert_one_block_per_user(seen[-1])
     stored = [m for m in rig.eng.messages if m["role"] == "user"]
@@ -79,6 +89,15 @@ def test_each_request_extends_the_previous_one(kind, monkeypatch):
     assert _dump(stored) == _dump(sent)
     blocks = [m["content"] for m in stored]
     assert len(set(blocks)) == 3
+
+
+def test_tool_calls_go_out_as_id_type_function():
+    from cabin.prompt_prefix import canonical_tool_turns
+    raw = {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": "{}"}, "type": "function"}]}
+    out = canonical_tool_turns([raw])[0]
+    assert json.dumps(out) == json.dumps({"role": "assistant", "content": None, "tool_calls": [
+        {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]})
+    assert "content" not in raw
 
 
 def test_off_provider_keeps_history_clean():
