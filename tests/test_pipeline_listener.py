@@ -53,6 +53,9 @@ class FakeEngine:
     def wake_required(self):
         return self.wake_needed
 
+    def voice_barges_in(self):
+        return self.barge_in and self.voice_ok
+
     def voice_opens_turn(self):
         return self.handsfree and self.voice_ok
 

@@ -821,8 +821,8 @@ class Engine:
         if self.state == "listening":
             return True
         if self.state == "idle":
-            return self.handsfree and self.voice_ok
-        return self.barge_in and self.voice_ok
+            return self.voice_opens_turn()
+        return self.voice_barges_in()
 
     def wake_required(self) -> bool:
         if self._from_tap:
@@ -839,6 +839,16 @@ class Engine:
             return False
         if not self.ptt:
             return True
+        return self._ptt_carve_out()
+
+    def voice_barges_in(self) -> bool:
+        """True when speech over Nova's reply may interrupt it. Push-to-talk leaves that to a tap,
+        except in the follow-up window or while a checkout, code or confirmation is open."""
+        if not (self.barge_in and self.voice_ok):
+            return False
+        return self._ptt_carve_out() if self.ptt else True
+
+    def _ptt_carve_out(self) -> bool:
         from .frontend.plugin import followup, otp_pending
         return otp_pending(self) or followup(self)
 
@@ -1096,7 +1106,7 @@ class Engine:
                     player.flush()
                 self._barge = hold = BargeHold(self._remote_turn, onset)
                 self._open_hold_session(hold)
-            elif ev == "start" and self.barge_in and self.voice_ok:
+            elif ev == "start" and self.voice_barges_in():
                 self._user_activity("you spoke")
                 onset = getattr(self.vad, "last_onset_t", 0.0)
                 if not self._hold_reply(self._remote_turn, onset, own_stt=True):

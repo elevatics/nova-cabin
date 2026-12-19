@@ -24,6 +24,8 @@ class FakeSD:
 
 
 def _patch(monkeypatch, devices=DEVICES, shared=None):
+    from cabin.config import Settings
+    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, *a, **k: cls({})))
     monkeypatch.setattr(audio, "sd", FakeSD(devices))
     if shared is None:
         monkeypatch.delenv("AUDIO_SHARED", raising=False)

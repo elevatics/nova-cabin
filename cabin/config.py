@@ -15,7 +15,7 @@ def models_dir() -> Path:
     return Path(base) / "nova-cabin" / "models"
 
 # Names read from the process environment even when .env does not list them.
-ENV_KEYS = ("AIC_SDK_LICENSE", "AIC_MODEL_DIR", "AIC_VAD_MODEL", "AIC_ENHANCE_MODEL",
+ENV_KEYS = ("TALK_MODE", "AIC_SDK_LICENSE", "AIC_MODEL_DIR", "AIC_VAD_MODEL", "AIC_ENHANCE_MODEL",
             "AIC_ENHANCEMENT_LEVEL", "AIC_TYTO_ENABLED", "VAD_ENGINE", "VAD_ENHANCE",
             "VAD_MIN_VOLUME", "VOICE_PIPELINE", "LLM_PIPELINE",
             "STT_FALLBACK_BACKLOG_MS", "STT_FINAL_TIMEOUT_MS", "STT_FALLBACK_THERMAL_LEVEL", "LISTENER_WATCHDOG_S", "PARAKEET_PARTIALS", "SPEAKER_TAG",

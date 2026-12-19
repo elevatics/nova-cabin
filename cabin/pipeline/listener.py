@@ -98,6 +98,7 @@ class ListenerEngine(Protocol):
     def emit(self, kind: str, value: object) -> None: ...
     def wake_required(self) -> bool: ...
     def voice_opens_turn(self) -> bool: ...
+    def voice_barges_in(self) -> bool: ...
     def voice_started(self) -> None: ...      # the driver began speaking while idle or listening
     def voice_stopped(self) -> None: ...      # speech ended; the text is on its way
     def voice_barge_in(self) -> None: ...     # the driver spoke over the assistant
@@ -227,7 +228,7 @@ class EngineBridge(FrameProcessor):
                 eng.voice_started()
         elif eng.state == "listening":
             eng.voice_started()
-        elif eng.state in ("thinking", "speaking") and eng.barge_in and eng.voice_ok:
+        elif eng.state in ("thinking", "speaking") and eng.voice_barges_in():
             eng.voice_barge_in()
 
     def _on_final(self, text: str, frame: Frame | None = None) -> None:
