@@ -16,6 +16,7 @@ def test_remote_stop_powers_daemon_camera_off() -> None:
     calls: list[str] = []
     cam = _cam(calls)
     cam.start()
+    cam.flush_remote_power()
     cam.stop()
     cam.flush_remote_power()
     assert calls == ["start", "stop"]
