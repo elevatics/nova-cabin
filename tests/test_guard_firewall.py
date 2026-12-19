@@ -273,3 +273,45 @@ def test_firewall_lane_invalid_warns_once_and_uses_default(caplog):
     warnings = [r for r in caplog.records if "TRT_FIREWALL_LANE" in r.getMessage()]
     assert len(warnings) == 1 and "voice-rt" in warnings[0].getMessage()
     assert firewall.firewall_lane(Settings({"TRT_FIREWALL_LANE": "bg_bot"})) == "bg_bot"
+
+
+class _RouterClient:
+    def __init__(self, bodies):
+        self.bodies = bodies
+
+    def post(self, path, json=None, timeout=None):
+        self.bodies.append((path, json))
+
+        class Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"choices": [{"message": {"content": '{"is_injection": true, "is_phishing": false}'}}]}
+        return Resp()
+
+
+@aio
+async def test_firewall_flag_sends_the_decision_to_the_trt_router_model(monkeypatch):
+    from cabin.config import Settings
+    from cabin.guard import firewall
+    from cabin.trt_broker import oneshot
+
+    monkeypatch.setattr(firewall, "load_compiled_instructions", lambda name: "classify")
+    bodies = []
+    monkeypatch.setattr(oneshot, "shared_trt_http_client", lambda sock, lane: _RouterClient(bodies))
+
+    def no_ollama(*a, **k):
+        raise AssertionError("ollama called")
+
+    monkeypatch.setattr(firewall, "_dspy_firewall_classify_sync", no_ollama)
+    cfg = Settings({"LLM_PROVIDER": "trt_edgellm", "DSPY_FIREWALL_ENABLED": "true"})
+    (flags,) = await assess(["hello"], None, cfg=cfg)
+    assert "dspy_firewall" in flags.reasons and flags.injection >= 0.95
+    assert bodies and bodies[0][1]["model"] == "router"
+
+    bodies.clear()
+    cfg.set("DSPY_FIREWALL_ENABLED", "false")
+    (flags,) = await assess(["hello"], None, cfg=cfg)
+    assert "dspy_firewall" not in flags.reasons and flags.injection == 0.0
+    assert bodies == []
