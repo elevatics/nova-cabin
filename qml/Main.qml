@@ -81,6 +81,19 @@ Window {
         Loader { id: agentRunStrip; active: Boolean(assistant.agentRun && assistant.agentRun.active); source: "components/AgentRunCard.qml"; x: 822; y: Theme.statusH + 10; width: 1060; z: 38 }
         Loader { id: vehiclePanel; active: Boolean(assistant.vehiclePanel && assistant.vehiclePanel.open); source: "components/VehicleControlCard.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 18; anchors.leftMargin: 48; anchors.rightMargin: 48; anchors.bottomMargin: Theme.dockH + 24; z: 42 }
         Loader { id: cameraPanel; active: cabinCam.open; source: "components/CameraPanel.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 18; anchors.leftMargin: 48; anchors.rightMargin: 48; anchors.bottomMargin: Theme.dockH + 24; z: 42 }
+        // One panel at a time: opening either closes the other.
+        Connections {
+            target: cabinCam
+            function onOpenChanged() {
+                if (cabinCam.open && assistant.vehiclePanel && assistant.vehiclePanel.open) assistant.toggleVehiclePanel()
+            }
+        }
+        Connections {
+            target: assistant
+            function onVehiclePanelChanged() {
+                if (assistant.vehiclePanel && assistant.vehiclePanel.open && cabinCam.open) cabinCam.setOpen(false)
+            }
+        }
         Loader { id: approvalOverlay; active: Boolean(assistant.approval && assistant.approval.open); source: "components/ApprovalOverlay.qml"; anchors.fill: parent; z: 48 }
 
         // ── right column: conversation or navigation ───────────
