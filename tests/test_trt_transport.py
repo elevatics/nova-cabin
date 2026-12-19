@@ -50,6 +50,15 @@ class FakeFrameServer:
         self._started = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
+    async def _until_abandoned(self, reader) -> bool:
+        """Wait for a cancel frame (True, connection stays usable) or for the client to hang up (False)."""
+        while (msg := await read_frame(reader)) is not None:
+            if msg["op"] == "cancel":
+                self.eof.set()
+                return True
+        self.eof.set()
+        return False
+
     async def _handle(self, reader, writer):
         try:
             while (msg := await read_frame(reader)) is not None:
@@ -65,10 +74,8 @@ class FakeFrameServer:
                     await write_frame(writer, {"id": rid, "type": "error", "code": "engine_error",
                                                "message": "engine died"})
                 elif msg["body"].get("model") == "hang":
-                    while await reader.read(1024):
-                        pass
-                    self.eof.set()
-                    return
+                    if not await self._until_abandoned(reader):
+                        return
                 elif (msg["body"].get("model") == "preempt_always"
                       or (msg["body"].get("model") == "preempt_once" and self.preempts < 1)):
                     self.preempts += 1
@@ -76,10 +83,8 @@ class FakeFrameServer:
                                                "message": "yielded"})
                 elif msg["body"].get("model") == "slow":
                     await write_frame(writer, {"id": rid, "type": "chunk", "chunk": CHUNKS[0]})
-                    while await reader.read(1024):
-                        pass
-                    self.eof.set()
-                    return
+                    if not await self._until_abandoned(reader):
+                        return
                 else:
                     for c in CHUNKS:
                         await write_frame(writer, {"id": rid, "type": "chunk", "chunk": c})
@@ -180,7 +185,7 @@ async def test_daemon_not_running_is_503(tmp_path):
 
 
 @aio
-async def test_closing_stream_closes_connection(fake_frame_server):
+async def test_closing_stream_cancels_the_request(fake_frame_server):
     client = _sdk(fake_frame_server.sock)
     stream = await client.chat.completions.create(model="slow", messages=MESSAGES, stream=True)
     async for _ in stream:
@@ -265,7 +270,7 @@ def _sync_sdk(sock, timeout):
 
 
 @aio
-async def test_async_hung_daemon_times_out_and_closes_socket(fake_frame_server):
+async def test_async_hung_daemon_times_out_and_cancels_request(fake_frame_server):
     client = openai.AsyncOpenAI(base_url=BASE_URL, api_key="local", max_retries=0,
                                 http_client=trt_async_http_client(fake_frame_server.sock, timeout=0.3))
     for stream in (False, True):

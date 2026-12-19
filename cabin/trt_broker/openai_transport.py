@@ -10,11 +10,11 @@ from collections.abc import AsyncIterator, Iterator
 import httpx
 
 from cabin.trt_broker.client import (
-    TrtClient,
     TrtError,
     health_sync,
     not_running,
     send_sync,
+    shared_trt_client,
 )
 from cabin.trt_broker.protocol import ProtocolError, read_frame_sync
 
@@ -164,7 +164,10 @@ class _AsyncSse(httpx.AsyncByteStream):
 class TrtAsyncTransport(httpx.AsyncBaseTransport):
     def __init__(self, sock_path: str, *, lane: str = "voice_rt", connect_timeout: float = 2.0) -> None:
         self.sock_path, self.lane = sock_path, lane
-        self._client = TrtClient(sock_path, connect_timeout=connect_timeout)
+        self._client = shared_trt_client(sock_path, connect_timeout)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
@@ -304,7 +307,7 @@ _SYNC_CLIENTS: dict[tuple[str, str], httpx.Client] = {}
 
 
 def shared_trt_async_http_client(sock_path: str, lane: str = "voice_rt") -> httpx.AsyncClient:
-    """One process-lifetime async client per (socket, lane); each request opens its own socket connection."""
+    """One process-lifetime async client per (socket, lane); requests multiplex over one daemon connection per event loop."""
     key = (sock_path, lane)
     if key not in _ASYNC_CLIENTS:
         _ASYNC_CLIENTS[key] = trt_async_http_client(sock_path, lane=lane)

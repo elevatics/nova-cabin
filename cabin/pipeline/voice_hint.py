@@ -80,5 +80,5 @@ def trt_hint_sender(settings: Settings) -> HintSender | None:
     """The daemon hint call when the LLM runs on the TensorRT daemon, otherwise ``None``."""
     if settings.get("LLM_PROVIDER", "").strip().lower() != "trt_edgellm":
         return None
-    from ..trt_broker.client import TrtClient
-    return TrtClient(settings.trt_daemon_sock(), connect_timeout=CONNECT_TIMEOUT_S).voice_hint
+    from ..trt_broker.client import shared_trt_client
+    return shared_trt_client(settings.trt_daemon_sock(), CONNECT_TIMEOUT_S).voice_hint
