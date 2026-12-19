@@ -40,6 +40,13 @@ CHIPS: dict[str, tuple[str, str, str | None]] = {
 }
 
 
+def _noop() -> None:
+    return None
+
+
+RemoteOpen = Callable[[], tuple[Callable[[], bytes | None], Callable[[], None]]]
+
+
 def _encode_local(frame: Any) -> bytes | None:
     """An RGB array as a preview-width JPEG; never upscaled."""
     from PIL import Image
@@ -55,13 +62,14 @@ def _encode_local(frame: Any) -> bytes | None:
 class CabinCamFeed:
     """Newest preview JPEG, polled by a background thread that exists only between ``open()`` and ``close()``.
 
-    A muted camera is never fetched from and never started. ``latest()`` is a cached read, safe on the GUI thread.
+    Each poller thread opens its own remote fetcher (own event loop and client) and closes it on exit, so a thread
+    that outlives a close/open never shares state with its successor. A muted camera is never fetched from and never started. ``latest()`` is a cached read, safe on the GUI thread.
     """
 
-    def __init__(self, camera_fn: Callable[[], Any], remote_fetch: Callable[[], bytes | None] | None = None,
+    def __init__(self, camera_fn: Callable[[], Any], remote_open: RemoteOpen | None = None,
                  *, interval_s: float = PREVIEW_INTERVAL_S) -> None:
         self._camera_fn = camera_fn
-        self._remote_fetch = remote_fetch
+        self._remote_open = remote_open
         self._interval_s = interval_s
         self._lock = threading.Lock()
         self._frame: bytes | None = None
@@ -92,47 +100,74 @@ class CabinCamFeed:
             self._stop = None
             self._frame = None
 
-    def _grab(self) -> bytes | None:
+    def _grab(self, remote: Callable[[], bytes | None] | None) -> bytes | None:
         camera = self._camera_fn()
         if camera is None or getattr(camera, "muted", False) or not getattr(camera, "ok", False):
             return None
-        if getattr(camera, "remote", False) and self._remote_fetch is not None:
-            return self._remote_fetch() or None
+        if getattr(camera, "remote", False) and remote is not None:
+            return remote() or None
         frame = camera.latest()
         return None if frame is None else _encode_local(frame)
 
     def _run(self, stop: threading.Event) -> None:
-        while not stop.is_set():
-            t0 = time.monotonic()
+        remote: Callable[[], bytes | None] | None = None
+        release: Callable[[], None] = _noop
+        if self._remote_open is not None:
             try:
-                jpg = self._grab()
-            except Exception:  # a missed preview frame is a blank tile, never an error on screen
-                log.debug("cabin camera preview fetch failed", exc_info=True)
-                jpg = None
-            with self._lock:
-                if stop.is_set():
-                    return
-                self._frame = jpg
-            stop.wait(max(0.0, self._interval_s - (time.monotonic() - t0)))
+                remote, release = self._remote_open()
+            except Exception:
+                log.debug("cabin camera preview fetcher unavailable", exc_info=True)
+        try:
+            while not stop.is_set():
+                t0 = time.monotonic()
+                try:
+                    jpg = self._grab(remote)
+                except Exception:  # a missed preview frame is a blank tile, never an error on screen
+                    log.debug("cabin camera preview fetch failed", exc_info=True)
+                    jpg = None
+                with self._lock:
+                    if stop.is_set():
+                        return
+                    self._frame = jpg
+                stop.wait(max(0.0, self._interval_s - (time.monotonic() - t0)))
+        finally:
+            try:
+                release()
+            except Exception:
+                log.debug("cabin camera preview fetcher close failed", exc_info=True)
 
 
-def remote_cam_fetcher(cfg: Any) -> Callable[[], bytes | None] | None:
-    """A blocking preview fetch (640 px, JPEG 75) from the peripheral daemon, or None without a daemon URL."""
+def remote_cam_fetcher(cfg: Any) -> RemoteOpen | None:
+    """A factory for blocking preview fetchers (640 px, JPEG 75) against the peripheral daemon.
+
+    Each call builds a client and an event loop for one poller thread and returns ``(fetch, close)``; ``close``
+    shuts the client and the loop. None without a daemon URL.
+    """
     from ..peripherals.client import PeripheralClient
 
     try:
-        client = PeripheralClient.from_settings(cfg)
+        if PeripheralClient.from_settings(cfg) is None:
+            return None
     except ValueError as exc:
         log.warning("remote camera preview off: %s", exc)
         return None
-    if client is None:
-        return None
-    loop = asyncio.new_event_loop()  # one poller thread at a time drives it, so it is never run concurrently
 
-    def fetch() -> bytes | None:
-        return loop.run_until_complete(client.get_camera_frame(max_w=PREVIEW_MAX_W, q=PREVIEW_QUALITY)) or None
+    def open_fetcher() -> tuple[Callable[[], bytes | None], Callable[[], None]]:
+        client = PeripheralClient.from_settings(cfg)
+        loop = asyncio.new_event_loop()
 
-    return fetch
+        def fetch() -> bytes | None:
+            return loop.run_until_complete(client.get_camera_frame(max_w=PREVIEW_MAX_W, q=PREVIEW_QUALITY)) or None
+
+        def close() -> None:
+            try:
+                loop.run_until_complete(client.aclose())
+            finally:
+                loop.close()
+
+        return fetch, close
+
+    return open_fetcher
 
 
 class CabinCamProvider(QQuickImageProvider):
@@ -202,6 +237,13 @@ class CabinCamBridge(QObject):
         else:
             self._feed.close()
         self.openChanged.emit()
+
+    def shutdown(self) -> None:
+        """Stop the preview feed; called before the engine is torn down."""
+        self._feed.close()
+        if self._open:
+            self._open = False
+            self.openChanged.emit()
 
     @Slot()
     def toggle(self) -> None:

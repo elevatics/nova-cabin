@@ -257,6 +257,7 @@ def main() -> int:
         QTimer.singleShot(args.delay, grab)
 
     rc = app.exec()
+    cabin_cam.shutdown()
     if runtime:
         runtime.shutdown()
     del engine

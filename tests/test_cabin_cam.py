@@ -58,7 +58,7 @@ def test_open_polls_remote_fetch_and_close_stops_it() -> None:
         calls.append(1)
         return _jpeg()
 
-    feed = CabinCamFeed(lambda: cam, fetch, interval_s=0.01)
+    feed = CabinCamFeed(lambda: cam, lambda: (fetch, lambda: None), interval_s=0.01)
     assert feed.latest() is None and not feed.running
     feed.open()
     assert _eventually(lambda: feed.latest() is not None)
@@ -88,7 +88,7 @@ def test_local_camera_is_downscaled_to_the_preview_width() -> None:
 def test_muted_camera_is_never_fetched_or_started() -> None:
     cam = FakeCamera(muted=True, remote=True)
     calls: list[int] = []
-    feed = CabinCamFeed(lambda: cam, lambda: calls.append(1) or _jpeg(), interval_s=0.01)
+    feed = CabinCamFeed(lambda: cam, lambda: (lambda: calls.append(1) or _jpeg(), lambda: None), interval_s=0.01)
     feed.open()
     time.sleep(0.08)
     feed.close()
@@ -101,7 +101,7 @@ def test_muted_camera_is_never_fetched_or_started() -> None:
 def test_provider_returns_blank_without_a_frame_and_the_frame_when_present() -> None:
     QGuiApplication.instance() or QGuiApplication([])
     cam = FakeCamera(remote=True)
-    feed = CabinCamFeed(lambda: cam, lambda: _jpeg(64, 48), interval_s=0.01)
+    feed = CabinCamFeed(lambda: cam, lambda: (lambda: _jpeg(64, 48), lambda: None), interval_s=0.01)
     prov = CabinCamProvider(feed)
     from PySide6.QtCore import QSize
 
@@ -365,3 +365,85 @@ def test_panel_chip_taps_reach_the_bridge_and_scene_scan_waits_for_park() -> Non
     finally:
         _release(obj, keep)
         loop.stop()
+
+
+def test_quick_close_open_gives_each_poller_its_own_fetcher_and_frames_keep_flowing() -> None:
+    cam = FakeCamera(remote=True)
+    opened: list[object] = []
+    closed: list[object] = []
+    busy = threading.Lock()
+    overlaps: list[int] = []
+
+    def remote_open():
+        loop = asyncio.new_event_loop()
+        opened.append(loop)
+
+        def fetch() -> bytes | None:
+            if not busy.acquire(blocking=False):  # a shared loop would be "already running" here
+                overlaps.append(1)
+                raise RuntimeError("This event loop is already running")
+            try:
+                time.sleep(0.03)
+                return _jpeg()
+            finally:
+                busy.release()
+
+        def close() -> None:
+            loop.close()
+            closed.append(loop)
+
+        return fetch, close
+
+    feed = CabinCamFeed(lambda: cam, remote_open, interval_s=0.005)
+    feed.open()
+    assert _eventually(lambda: feed.latest() is not None)
+    feed.close()
+    feed.open()  # the first thread is still inside its slow fetch
+    assert _eventually(lambda: feed.latest() is not None)
+    assert len(opened) == 2
+    assert opened[0] is not opened[1]
+    feed.close()
+    assert _eventually(lambda: len(closed) == 2)
+    assert not feed.running
+
+
+def test_remote_cam_fetcher_opens_a_loop_and_client_per_call_and_closes_them(monkeypatch) -> None:
+    from cabin.peripherals import client as client_mod
+
+    made: list[object] = []
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.closed = False
+            made.append(self)
+
+        async def get_camera_frame(self, max_w=None, q=None) -> bytes:
+            assert (max_w, q) == (640, 75)
+            return b"jpg"
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(client_mod.PeripheralClient, "from_settings", classmethod(lambda cls, cfg: FakeClient()))
+    factory = cabin_cam.remote_cam_fetcher(object())
+    assert factory is not None
+    fetch, close = factory()
+    assert fetch() == b"jpg"
+    close()
+    assert made[-1].closed is True
+    _fetch2, close2 = factory()
+    assert len({id(c) for c in made}) == len(made) >= 3
+    close2()
+
+
+def test_shutdown_closes_the_feed() -> None:
+    cam = FakeCamera(remote=True)
+    feed = CabinCamFeed(lambda: cam, lambda: (lambda: _jpeg(), lambda: None), interval_s=0.01)
+    QGuiApplication.instance() or QGuiApplication([])
+    b = CabinCamBridge(feed, spawn=None, vlm_fn=lambda: None, frame_fn=lambda: None, speed_kmh_fn=lambda: 0.0)
+    b.setOpen(True)
+    assert _eventually(lambda: feed.latest() is not None)
+    b.shutdown()
+    assert b.open is False
+    assert _eventually(lambda: not feed.running)
+    assert feed.latest() is None
