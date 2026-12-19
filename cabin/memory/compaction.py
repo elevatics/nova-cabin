@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 
 from ..prompt_prefix import strip_live_context
@@ -19,6 +20,9 @@ KEEP_TURNS = 6
 SUMMARY_PREFIX = "Summary of the earlier conversation: "
 _TOOL_RESULT_CLIP = 400
 _FALLBACK_CLIP = 1200
+TOOL_RESULT_KEEP_CHARS = 1200
+TOOL_CLIP_MARKER = "chars trimmed]"
+_CLIPPED = re.compile(r"\n\[…\d+ " + re.escape(TOOL_CLIP_MARKER) + r"\Z")
 
 
 def estimate_tokens(messages: list[dict]) -> int:
@@ -75,3 +79,41 @@ async def compact(messages: list[dict], budget_tokens: int,
         log.warning("summariser failed (%s); using a clipped digest", type(exc).__name__)
         summary = text[-_FALLBACK_CLIP:]
     return [*head, {"role": "system", "content": SUMMARY_PREFIX + summary}, *kept]
+
+
+def _clip_text(text: str, keep: int) -> str | None:
+    """The digest of an over-long text, or None when it is short enough or already a digest."""
+    if len(text) <= keep or _CLIPPED.search(text):
+        return None
+    return f"{text[:keep]}\n[…{len(text) - keep} {TOOL_CLIP_MARKER}"
+
+
+def clip_tool_results(messages: list[dict], keep: int) -> int:
+    """Shorten the tool results of earlier turns to a head plus a trimmed-count marker, in place.
+
+    Only content changes: every tool message and its tool_call_id stays, so call and result pairing is intact. The
+    newest user message and what follows it are the current turn and are left whole. A digest carries the marker and is
+    skipped on later passes, so a result is clipped once. Returns the number of messages changed."""
+    if keep <= 0:
+        return 0
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    changed = 0
+    for m in messages[:last_user]:
+        if m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            digest = _clip_text(content, keep)
+            if digest is not None:
+                m["content"] = digest
+                changed += 1
+        elif isinstance(content, list):
+            hit = False
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    digest = _clip_text(part["text"], keep)
+                    if digest is not None:
+                        part["text"] = digest
+                        hit = True
+            changed += hit
+    return changed

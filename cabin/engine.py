@@ -44,6 +44,7 @@ from .brain.guarantee import (ASK_PLACE, LET_ME_TRY, NUDGE, cant_first, needs_to
 from .brain.sentences import split_sentences
 from .brain.short_tts import ShortTTS, active_limit
 from .config import Settings
+from .memory.compaction import TOOL_RESULT_KEEP_CHARS, clip_tool_results
 from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
@@ -1619,6 +1620,7 @@ class Engine:
         if self.guard is not None:
             self.guard.begin_turn()
         self.messages.append({"role": "user", "content": user_text})
+        clip_tool_results(self.messages, int(self.cfg.num("TOOL_RESULT_KEEP_CHARS", TOOL_RESULT_KEEP_CHARS)))
         self._trim_history()
         while self.messages and self.messages[0]["role"] == "tool":       # never start on orphan tool msgs
             self.messages.pop(0)
