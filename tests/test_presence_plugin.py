@@ -570,3 +570,29 @@ async def test_camera_toggle_mutes_the_scene_tools(monkeypatch, tmp_path):
     await eng.action_handlers["camera_toggle"]({"enabled": True})
     res, _, _ = await tools.handlers["cabin_scene_ask"]("rear_occupied")
     assert res["label"] == "bag"
+
+
+class _SlowCamera(Camera):
+    """A remote camera whose frame fetch blocks, like an HTTP GET to an unreachable peripheral."""
+
+    def latest(self):
+        import time
+        time.sleep(0.4)
+        return super().latest()
+
+
+async def _ticks_during(coro, period=0.02):
+    ticks = 0
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        await asyncio.sleep(period)
+        ticks += 1
+    return await task, ticks
+
+
+@aio
+async def test_face_present_fetches_frame_off_the_event_loop():
+    eng = SimpleNamespace(camera=_SlowCamera(), face_tracker=Tracker(faces=1))
+    found, ticks = await _ticks_during(plugin.make_face_present(eng)())
+    assert found is True
+    assert ticks >= 10          # the loop kept running while the frame was fetched

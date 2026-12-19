@@ -115,3 +115,25 @@ def test_dms_loop_skips_when_camera_down_or_no_frame():
         assert bus.last("dms.state") is None
 
     asyncio.run(go())
+
+
+def test_dms_step_fetches_frame_off_the_event_loop():
+    import time as _t
+
+    class SlowCam(_FakeCamera):
+        def latest(self):
+            _t.sleep(0.4)
+            return super().latest()
+
+    async def run():
+        loop = DmsLoop(SlowCam(), _FakeTracker(lambda: [_driver_face()]), EventBus(),
+                       debounce_s=0.0)
+        task = asyncio.ensure_future(loop.step())
+        ticks = 0
+        while not task.done():
+            await asyncio.sleep(0.02)
+            ticks += 1
+        await task
+        return ticks
+
+    assert asyncio.run(run()) >= 10     # the loop kept running while the frame was fetched

@@ -80,7 +80,7 @@ def make_face_present(engine, clock=time.monotonic, closed=lambda: False, muted=
                 await tracker.restart()
             if not tracker.ok:
                 return None
-        frame = camera.latest()
+        frame = await asyncio.to_thread(camera.latest)
         if frame is None:
             now = clock()
             if state["none_since"] is None:

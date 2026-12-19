@@ -427,7 +427,7 @@ class DmsLoop:
     async def step(self) -> dict | None:
         if self._camera is None or not getattr(self._camera, "ok", False):
             return None
-        frame = self._camera.latest()
+        frame = await asyncio.to_thread(self._camera.latest)
         if frame is None:
             return None
         h, w = frame.shape[:2]
