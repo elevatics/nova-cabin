@@ -198,14 +198,11 @@ class RemoteFaceClient:
             res = resp.json() if resp.content else {}
         except Exception as exc:  # noqa: BLE001
             log.debug("remote F455 sync authenticate failed: %s", exc)
-            return RemoteFaceScan(
-                matched=False,
-                user_id=None,
-                spoof_detected=False,
-                available=False,
-                status="Unavailable",
-                reason=type(exc).__name__,
-            )
+            return self._unavailable(exc)
+        return self._scan_from(res)
+
+    @staticmethod
+    def _scan_from(res: dict[str, Any]) -> RemoteFaceScan:
         auth_ok = bool(res.get("authenticated"))
         spoof = bool(res.get("spoof_detected"))
         reason = str(res.get("reason") or ("matched" if auth_ok else "not_matched"))
@@ -221,6 +218,20 @@ class RemoteFaceClient:
             confidence=float(res.get("confidence") or 0.0),
             reason=reason,
         )
+
+    @staticmethod
+    def _unavailable(exc: Exception) -> RemoteFaceScan:
+        return RemoteFaceScan(matched=False, user_id=None, spoof_detected=False, available=False,
+                              status="Unavailable", reason=type(exc).__name__)
+
+    async def scan_async(self, timeout_s: float = 5.0) -> RemoteFaceScan:
+        """The same scan over the peripheral client's async path (its injected http client and settings)."""
+        try:
+            res = await self.authenticate_async(timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 async authenticate failed: %s", exc)
+            return self._unavailable(exc)
+        return self._scan_from(res or {})
 
 
 class RemoteFaceRung:
@@ -249,7 +260,7 @@ class RemoteFaceVerifier:
 
     async def verify(self, timeout_s: float = 5.0) -> RemoteAuthResult:
         try:
-            scan = await asyncio.to_thread(self.client.authenticate, timeout_s)
+            scan = await self.client.scan_async(timeout_s)
         except Exception as exc:  # noqa: BLE001
             log.warning("remote F455 authenticate failed: %s", exc)
             return RemoteAuthResult(

@@ -63,7 +63,9 @@ def make_client(daemon: Daemon | None = None, *, down: bool = False):
         return daemon.handler(request)
 
     sync = httpx.Client(transport=httpx.MockTransport(handler))
-    return RemoteFaceClient(PeripheralClient(URL, SECRET), sync_client=sync), daemon
+    asynchronous = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    peripheral = PeripheralClient(URL, SECRET, http_client=asynchronous)
+    return RemoteFaceClient(peripheral, sync_client=sync), daemon
 
 
 def test_client_covers_the_enroll_service_interface():

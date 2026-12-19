@@ -429,20 +429,30 @@ def _identify(rung, known: dict[str, str], seen: dict):
     if rung is None or client is None or not hasattr(rung, "_expected") or not callable(getattr(client, "authenticate", None)):
         return None
     original, old = client.authenticate, rung._expected
+    original_async = getattr(client, "scan_async", None)
 
-    def authenticate(timeout_s):
-        r = original(timeout_s)
+    def note(r):
         seen["user"] = r.user_id if getattr(r, "matched", False) else None
         return r
+
+    def authenticate(timeout_s):
+        return note(original(timeout_s))
     client.authenticate = authenticate
+    if callable(original_async):
+        async def scan_async(timeout_s=5.0):
+            return note(await original_async(timeout_s))
+        client.scan_async = scan_async
     rung._expected = lambda: seen.get("user") if seen.get("user") in known else None
 
     def undo():
         rung._expected = old
-        try:
-            del client.authenticate                                   # back to the class method
-        except AttributeError:
-            client.authenticate = original
+        for name, fallback in (("authenticate", original), ("scan_async", original_async)):
+            if fallback is None:
+                continue
+            try:
+                delattr(client, name)                                 # back to the class method
+            except AttributeError:
+                setattr(client, name, fallback)
     return undo
 
 
