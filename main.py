@@ -14,6 +14,7 @@ Keys: Space talk/stop · K keyboard · D HUD · F fullscreen
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import os
 import signal
@@ -32,6 +33,12 @@ from cabin.icons import IconProvider
 from cabin.lipsync import LipSyncDriver
 from cabin.nav.live_map import NovaMapProvider
 from cabin.pipeline.logs import route_pipecat_logging
+from cabin.services.cabin_cam import (
+    CabinCamBridge,
+    CabinCamFeed,
+    CabinCamProvider,
+    remote_cam_fetcher,
+)
 from cabin.services.face_preview import (
     FacePreviewProvider,
     RemoteFacePreview,
@@ -193,8 +200,24 @@ def main() -> int:
     engine.addImageProvider("novamap", NovaMapProvider())
     preview_fetch = remote_preview_fetcher(cfg)
     engine.addImageProvider("facepreview", FacePreviewProvider(RemoteFacePreview(preview_fetch) if preview_fetch else None))
+    cam_eng = runtime.engine if runtime else None
+    cam_feed = CabinCamFeed(lambda: getattr(cam_eng, "camera", None), remote_cam_fetcher(cfg))
+    engine.addImageProvider("cabincam", CabinCamProvider(cam_feed))
+
+    async def cam_frame():
+        grab = getattr(cam_eng, "live_frame", None)
+        return await grab() if grab is not None else None
+
+    cabin_cam = CabinCamBridge(
+        cam_feed,
+        spawn=(lambda coro: asyncio.run_coroutine_threadsafe(coro, runtime.loop)) if runtime else None,
+        vlm_fn=lambda: getattr(cam_eng, "vlm", None),
+        frame_fn=cam_frame,
+        speed_kmh_fn=lambda: float(getattr(getattr(cam_eng, "vehicle", None), "speed_mps", 0.0) or 0.0) * 3.6,
+    )
     ctx = engine.rootContext()
     ctx.setContextProperty("assistant", ctrl)
+    ctx.setContextProperty("cabinCam", cabin_cam)
     ctx.setContextProperty("showPerf", args.fps or args.diagnostics)
     ctx.setContextProperty("diagnostics", make_diagnostics(runtime))
     ctx.setContextProperty("perfLog", bool(args.fps and args.fps_log))

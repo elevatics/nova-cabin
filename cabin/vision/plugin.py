@@ -126,6 +126,8 @@ def install(engine) -> None:
             return None
         return await asyncio.to_thread(camera.latest)
 
+    engine.live_frame = live_frame
+
     tools = getattr(engine, "tools", None)
     if tools is not None:
         async def cabin_scene_ask(question_id: str, question: str | None = None):

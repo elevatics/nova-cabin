@@ -45,6 +45,11 @@ class Camera:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    @property
+    def remote(self) -> bool:
+        """True when frames come from the peripheral daemon instead of a local device."""
+        return self._remote
+
     def _source(self) -> str | int | None:
         dev = find_device(self.match, self._by_id)
         if dev:
