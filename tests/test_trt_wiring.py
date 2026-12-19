@@ -159,6 +159,22 @@ async def test_trt_vlm_sends_image_on_omni_lane(fake_daemon):
     assert answer == "Two people"
 
 
+@aio
+async def test_trt_vlm_structured_request_is_guided_and_plain_reply_has_no_boxes(fake_daemon):
+    await fake_daemon.start()
+    vlm = TrtVlm(sock_path=fake_daemon.sock)
+    try:
+        out = await vlm.ask_structured(np.zeros((48, 64, 3), dtype=np.uint8), "rear_occupied")
+    finally:
+        await vlm.close()
+        await fake_daemon.close()
+    body = fake_daemon.vlm.bodies[0]
+    schema = body["guided_decoding"]["json_schema"]
+    assert set(schema["required"]) == {"summary", "objects"}
+    assert body["model"] == "vlm" and fake_daemon.vlm.priorities == [0]
+    assert out == {"summary": "Two people", "objects": []}
+
+
 def test_make_vlm_picks_trt(tmp_path, monkeypatch):
     monkeypatch.setenv("TRT_DAEMON_SOCK", str(tmp_path / "d.sock"))
     monkeypatch.setenv("VLM_BACKEND", "trt_edgellm")

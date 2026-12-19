@@ -22,6 +22,7 @@ from ..think_filter import strip_think_tags
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import trt_async_http_client
 from . import hailo_models
+from .scene_answer import SCENE_SCHEMA, STRUCTURED_SUFFIX, parse_scene_answer
 
 log = logging.getLogger("vision.vlm")
 
@@ -34,6 +35,8 @@ MAX_ANSWER_CHARS = 80
 PARKED_MAX_KMH = 2.0
 DEFAULT_IDLE_S = 300.0
 DEFAULT_MAX_TOKENS = 48
+STRUCTURED_MAX_TOKENS = 512
+STRUCTURED_SUMMARY_CHARS = 160
 STARTUP_TIMEOUT_S = 180.0
 SYSTEM_PROMPT = "You are a concise, accurate cabin assistant. Answer plainly in a few words."
 
@@ -88,13 +91,14 @@ def resolve_prompt(question_id: str, *, free_text: str | None = None,
     raise ValueError(f"unknown scene question: {question_id!r}")
 
 
-def sanitize_answer(raw: str, redactor: Redactor | None = None, *, redact: bool = True) -> str:
+def sanitize_answer(raw: str, redactor: Redactor | None = None, *, redact: bool = True,
+                    limit: int = MAX_ANSWER_CHARS) -> str:
     """Strip think/special tokens, normalize whitespace, optionally redact PII, and cap at ``MAX_ANSWER_CHARS``."""
     text = strip_think_tags((raw or "").replace("<|im_end|>", " "))
     text = " ".join(text.split())
     clean = (redactor or Redactor()).redact(text) if redact else text
-    if len(clean) > MAX_ANSWER_CHARS:
-        clean = clean[:MAX_ANSWER_CHARS].rstrip()
+    if len(clean) > limit:
+        clean = clean[:limit].rstrip()
     return clean
 
 
@@ -365,6 +369,29 @@ class OllamaVlm:
             self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
         return clean
 
+    async def ask_structured(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> dict:
+        """Like ``ask`` but with a JSON schema in ``format``: summary plus normalized object boxes."""
+        qid, question = resolve_prompt(question_id, free_text=free_text, speed_kmh=float(self._speed_kmh()))
+        if self._closed:
+            raise RuntimeError("VLM is closed")
+        body = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question + STRUCTURED_SUFFIX, "images": [encode_frame_jpeg_b64(frame)]},
+            ],
+            "stream": False,
+            "think": False,
+            "format": SCENE_SCHEMA,
+            "keep_alive": self._keep_alive,
+            "options": {"num_predict": STRUCTURED_MAX_TOKENS, "temperature": 0},
+        }
+        r = await self._client().post(f"{self._base_url}/api/chat", json=body, timeout=self._gen_timeout_s)
+        r.raise_for_status()
+        self._loaded = True
+        raw = ((r.json().get("message") or {}).get("content")) or ""
+        return finish_structured(qid, raw, self._redactor, self._bus, redact=not is_local_url(self._base_url))
+
 
 class TrtVlm:
     """Cabin scene questions answered by the ``vlm`` engine of the local TensorRT Edge-LLM daemon."""
@@ -437,6 +464,43 @@ class TrtVlm:
         if self._bus is not None:
             self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
         return clean
+
+    async def ask_structured(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> dict:
+        """Like ``ask`` but with guided JSON: ``{"summary": str, "objects": [{label, confidence, box}]}``."""
+        qid, question = resolve_prompt(question_id, free_text=free_text, speed_kmh=float(self._speed_kmh()))
+        if self._closed:
+            raise RuntimeError("VLM is closed")
+        img_b64 = encode_frame_jpeg_b64(frame)
+        body = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": [
+                    {"type": "text", "text": question + STRUCTURED_SUFFIX},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                ]},
+            ],
+            "stream": False,
+            "max_tokens": STRUCTURED_MAX_TOKENS,
+            "temperature": 0.0,
+            "guided_decoding": {"json_schema": SCENE_SCHEMA, "jump_forward": True},
+        }
+        r = await self._client().post(f"{TRT_BASE_URL}/chat/completions", json=body, timeout=self._gen_timeout_s)
+        r.raise_for_status()
+        self._loaded = True
+        raw = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        return finish_structured(qid, raw, self._redactor, self._bus, redact=False)
+
+
+def finish_structured(qid: str, raw: str, redactor: Redactor, bus, *, redact: bool) -> dict:
+    """Parse a structured reply, sanitize its text fields and publish ``vlm.answer`` with the summary."""
+    summary, objects = parse_scene_answer(strip_think_tags(raw or ""))
+    summary = sanitize_answer(summary, redactor, redact=redact, limit=STRUCTURED_SUMMARY_CHARS)
+    for obj in objects:
+        obj["label"] = sanitize_answer(obj["label"], redactor, redact=redact) or "object"
+    if bus is not None:
+        bus.publish("vlm.answer", {"question_id": qid, "label": summary})
+    return {"summary": summary, "objects": objects}
 
 
 def make_vlm(cfg, *, bus=None, speed_kmh: Callable[[], float] | None = None, idle_s: float = DEFAULT_IDLE_S):
