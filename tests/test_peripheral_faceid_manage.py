@@ -50,6 +50,7 @@ class FakeF455:
     auth_gate: threading.Event | None = None
     auth_entered: threading.Event = field(default_factory=threading.Event)
     cancelled: int = 0
+    enroll_error: Exception | None = None
     enrolled: list[tuple[str, float]] = field(default_factory=list)
 
     def list_users(self) -> list[str]:
@@ -63,6 +64,8 @@ class FakeF455:
 
     def enroll(self, user_id: str, timeout_s: float = 30.0) -> FakeResult:
         self.enrolled.append((user_id, timeout_s))
+        if self.enroll_error is not None:
+            raise self.enroll_error
         self.entered.set()
         if self.gate is not None:
             self.gate.wait(5.0)
@@ -79,6 +82,8 @@ class FakeF455:
         self.cancelled += 1
         if self.gate is not None:
             self.gate.set()
+        if self.auth_gate is not None:
+            self.auth_gate.set()
 
 
 def _provider(fake: FakeF455, *, present: bool = True, problem: str = "") -> LocalPeripheralProvider:
@@ -307,4 +312,78 @@ def test_authenticate_gives_up_with_unavailable_when_the_wait_runs_out() -> None
     finally:
         fake.auth_gate.set()  # type: ignore[union-attr]
         t1.join(3.0)
+        prov._stop.set()
+
+
+def test_enroll_cancels_a_running_authenticate_and_proceeds() -> None:
+    fake = FakeF455(auth_gate=threading.Event())
+    prov = _provider(fake)
+    scan: dict[str, Any] = {}
+    t = threading.Thread(target=lambda: scan.update(prov.faceid_authenticate(30.0)))
+    try:
+        t.start()
+        assert fake.auth_entered.wait(2.0)
+        res = prov.faceid_enroll("carol", 5.0)
+        assert res["matched"] is True and res["status"] == "Success"
+        assert fake.cancelled == 1
+        t.join(3.0)
+        assert not t.is_alive()
+    finally:
+        fake.auth_gate.set()  # type: ignore[union-attr]
+        prov._stop.set()
+
+
+def test_enroll_returns_busy_when_the_scan_does_not_end() -> None:
+    fake = FakeF455(auth_gate=threading.Event())
+    fake.cancel = lambda: None  # type: ignore[method-assign]
+    prov = _provider(fake)
+    prov._f455_enroll_wait_s = 0.1
+    t = threading.Thread(target=lambda: prov.faceid_authenticate(30.0))
+    try:
+        t.start()
+        assert fake.auth_entered.wait(2.0)
+        res = prov.faceid_enroll("carol", 5.0)
+        assert res["status"] == "Busy" and res["available"] is False and res["matched"] is False
+        assert prov._f455_enrolling is False
+        assert fake.enrolled == []
+    finally:
+        fake.auth_gate.set()  # type: ignore[union-attr]
+        t.join(3.0)
+        prov._stop.set()
+
+
+def test_enroll_failure_releases_the_lock_and_flag() -> None:
+    fake = FakeF455(enroll_error=RuntimeError("sdk exploded"))
+    prov = _provider(fake)
+    try:
+        res = prov.faceid_enroll("carol", 5.0)
+        assert res["status"] == "Unavailable" and res["available"] is False
+        assert prov._f455_enrolling is False
+        assert prov._f455_lock.acquire(blocking=False)
+        prov._f455_lock.release()
+        assert prov.faceid_authenticate(1.0)["authenticated"] is True
+    finally:
+        prov._stop.set()
+
+
+def test_enroll_timeout_is_clamped_to_one_to_120_seconds() -> None:
+    fake = FakeF455()
+    prov = _provider(fake)
+    try:
+        with TestClient(create_peripheral_app(prov, SECRET)) as tc:
+            for sent in (0, 999, 45):
+                assert tc.post("/api/faceid/enroll", headers=_hdr(), json={"user_id": "c", "timeout_s": sent}).status_code == 200
+            assert tc.post("/api/faceid/enroll", headers=_hdr(), json={"user_id": "c", "timeout_s": "soon"}).status_code == 200
+        assert [t for _, t in fake.enrolled] == [1.0, 120.0, 45.0, 30.0]
+    finally:
+        prov._stop.set()
+
+
+def test_remove_and_cancel_require_auth() -> None:
+    prov = _provider(FakeF455())
+    try:
+        with TestClient(create_peripheral_app(prov, SECRET)) as tc:
+            assert tc.post("/api/faceid/remove", json={"user_id": "bob"}).status_code == 401
+            assert tc.post("/api/faceid/cancel").status_code == 401
+    finally:
         prov._stop.set()
