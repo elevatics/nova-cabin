@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from respond_rig import ScriptedLLM, run
 
@@ -190,8 +191,10 @@ class _LLM:
 
     def __init__(self, text="Done."):
         self.text = text
+        self.lanes = []
 
-    async def stream(self, messages, tools=None):
+    async def stream(self, messages, tools=None, *, lane=None):
+        self.lanes.append(lane)
         yield "text", self.text
 
 
@@ -395,3 +398,11 @@ def test_session_stamp_advances_with_live_turns(brain, tmp_path):
         await mem.flush()
     run(go())
     assert mem.session.updated_at > before + 20 * 60
+
+
+def test_summary_runs_on_the_background_lane(tmp_path):
+    eng = SimpleNamespace(llm=_LLM("short summary"))
+    m = Memory.__new__(Memory)          # only the summariser is under test
+    m.engine = eng
+    assert asyncio.run(m._summarise("a long earlier conversation")) == "short summary"
+    assert eng.llm.lanes == ["bg_bot"]          # history compaction never queues ahead of a driver's turn

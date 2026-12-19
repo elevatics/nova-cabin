@@ -161,7 +161,7 @@ class _LLM:
     def __init__(self, text=None, delay=0):
         self.text, self.delay = text, delay
 
-    async def stream(self, messages, tools=None):
+    async def stream(self, messages, tools=None, *, lane=None):
         await asyncio.sleep(self.delay)
         yield ("text", self.text)
         yield ("done", "stop")

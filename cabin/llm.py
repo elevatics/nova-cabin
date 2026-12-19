@@ -81,7 +81,10 @@ class ChatClient:
         if r.status_code >= 400:
             raise LLMError(f"{self.label} {r.status_code}: {r.text[:200]}")
 
-    async def stream(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncIterator[tuple]:
+    async def stream(self, messages: list[dict], tools: list[dict] | None = None, *,
+                     lane: str | None = None) -> AsyncIterator[tuple]:
+        """Stream one completion. ``lane`` picks the TRT daemon lane (``bg_bot`` for background work)."""
+        wire = shared_trt_async_http_client(self._sock, lane) if lane and self.provider == "trt_edgellm" else self._wire
         red = get_redactor()
         bypass_pii = self._bypass_pii
         restore_text = None if bypass_pii else red.stream_restorer()
@@ -111,7 +114,7 @@ class ChatClient:
         finish = None
         usage = None
         for attempt in (0, 1):
-            async with self._wire.stream("POST", f"{self.base}/chat/completions", json=body,
+            async with wire.stream("POST", f"{self.base}/chat/completions", json=body,
                                         headers=self._headers(), timeout=httpx.Timeout(60, connect=10)) as r:
                 if r.status_code >= 400:
                     detail = (await r.aread()).decode(errors="ignore")[:400]

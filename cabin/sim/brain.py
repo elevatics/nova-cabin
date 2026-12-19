@@ -129,7 +129,7 @@ class SimBrain:
         self._ctx: dict = {}
 
     # ── public API (matches ChatClient) ──────────────────────────
-    async def stream(self, messages: list[dict], tools=None) -> AsyncIterator[tuple]:
+    async def stream(self, messages: list[dict], tools=None, *, lane: str | None = None) -> AsyncIterator[tuple]:
         await asyncio.sleep(self.rng.uniform(0.25, 0.55))           # time to first token
         last = messages[-1]
         if last["role"] == "tool":

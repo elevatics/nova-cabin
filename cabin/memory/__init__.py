@@ -450,7 +450,7 @@ class Memory:
 
         async def call() -> str:
             out = ""
-            async for ev in llm.stream(msgs, []):
+            async for ev in llm.stream(msgs, [], lane="bg_bot"):
                 if ev[0] == "text":
                     out += ev[1]
             return out
