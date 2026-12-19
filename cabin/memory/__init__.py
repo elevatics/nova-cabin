@@ -18,7 +18,17 @@ log = logging.getLogger("memory")
 
 MINE_EVERY_TURNS = 10
 ERROR_REPLY = "(error)"     # assistant placeholder the engine stores when a turn fails
-RESUME_WINDOW_S = 4 * 3600
+RESUME_MINUTES = 30
+RESUME_TURNS = 6
+RESUME_WINDOW_S = RESUME_MINUTES * 60
+
+
+def resume_window_s(cfg) -> float:
+    """Seconds a session may sit idle and still be resumed: MEMORY_RESUME_MINUTES, else the older
+    MEMORY_RESUME_HOURS when only that is set, else the default."""
+    if cfg.get("MEMORY_RESUME_MINUTES").strip() or not cfg.get("MEMORY_RESUME_HOURS").strip():
+        return cfg.num("MEMORY_RESUME_MINUTES", RESUME_MINUTES) * 60
+    return cfg.num("MEMORY_RESUME_HOURS", RESUME_MINUTES / 60) * 3600
 SUMMARY_TIMEOUT_S = 6.0
 _SUMMARY_SYSTEM = ("Summarise this earlier part of a driver's conversation with an in-car assistant in under "
                    "120 words. Keep facts the assistant may need again: places, orders, routes, choices, "
@@ -69,12 +79,13 @@ class Memory:
 
     def __init__(self, engine, path: str | Path | None = None, driver_id: str = "driver",
                  budget_tokens: int = DEFAULT_BUDGET_TOKENS, resume_s: float = RESUME_WINDOW_S,
-                 defer: bool = False) -> None:
+                 resume_turns: int = RESUME_TURNS, defer: bool = False) -> None:
         self.engine = engine
         self.budget = int(budget_tokens)
         self._path = path
         self.driver_id = driver_id
         self._resume_s = resume_s
+        self._resume_turns = int(resume_turns)
         self.store: SessionStore | None = None
         self.profile: ProfileStore | None = None
         self.md_sync: MarkdownMemorySync | None = None
@@ -107,7 +118,7 @@ class Memory:
         last = store.last_session(self.driver_id)
         if last and time.time() - last.updated_at < self._resume_s:
             session = last
-            self.engine.messages = store.load_messages(last.id, self.budget)
+            self.engine.messages = store.load_messages(last.id, self.budget, self._resume_turns)
             self._mined_id = store.max_turn_id(last.id)
         else:
             session = store.open_session(self.driver_id)

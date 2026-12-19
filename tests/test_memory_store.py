@@ -312,3 +312,54 @@ def test_summary_write_in_flight_does_not_land_after_purge(tmp_path):
     assert not any("Summary" in x for x in eng.system_extra)
     assert m.store.summary(m.session.id) == "" and m.store.summary(old) == ""
     assert eng.messages == []
+
+
+def _seed_turns(store, sess, n):
+    for i in range(n):
+        store.record_turn(sess.id, "user", f"q{i}", [], [], [])
+        store.record_turn(sess.id, "assistant", None, [_call(f"c{i}")], [{"id": f"c{i}", "content": "{}"}], [])
+        store.record_turn(sess.id, "assistant", f"a{i}", [], [], [])
+
+
+def test_load_messages_keeps_last_turns_on_a_user_boundary(tmp_path):
+    s = SessionStore(tmp_path / "m.db")
+    sess = s.open_session("d")
+    _seed_turns(s, sess, 10)
+    msgs = s.load_messages(sess.id, budget_tokens=10**6, max_turns=6)
+    assert msgs[0] == {"role": "user", "content": "q4"}
+    assert sum(m["role"] == "user" for m in msgs) == 6 and msgs[-1]["content"] == "a9"
+    calls = {c["id"] for m in msgs for c in m.get("tool_calls", [])}
+    assert calls == {m["tool_call_id"] for m in msgs if m["role"] == "tool"} and len(calls) == 6
+    assert s.load_messages(sess.id, budget_tokens=10**6, max_turns=6) == msgs
+    assert len(s.load_messages(sess.id, budget_tokens=10**6)) == 40
+    assert len(s.load_messages(sess.id, budget_tokens=10**6, max_turns=50)) == 40
+
+
+def _resume(brain, tmp_path, age_s, **kw):
+    rig = brain(llm=ScriptedLLM([("text", "ok")]), planner=True)
+    s = SessionStore(tmp_path / "m.db")
+    sess = s.open_session("d")
+    _seed_turns(s, sess, 10)
+    with s._tx() as db:
+        db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (time.time() - age_s, sess.id))
+    mem = Memory(rig.eng, tmp_path / "m.db", driver_id="d", budget_tokens=10**6, **kw)
+    return rig.eng, sess, mem
+
+
+def test_resume_restores_only_recent_turns_within_window(brain, tmp_path):
+    eng, sess, mem = _resume(brain, tmp_path, 10 * 60, resume_s=1800, resume_turns=6)
+    assert mem.session.id == sess.id
+    assert sum(m["role"] == "user" for m in eng.messages) == 6 and eng.messages[0]["content"] == "q4"
+
+
+def test_stale_session_starts_clean(brain, tmp_path):
+    eng, sess, mem = _resume(brain, tmp_path, 45 * 60, resume_s=1800, resume_turns=6)
+    assert mem.session.id != sess.id and eng.messages == []
+
+
+def test_resume_window_setting_precedence():
+    from cabin.config import Settings
+    from cabin.memory import resume_window_s
+    assert resume_window_s(Settings({})) == 1800
+    assert resume_window_s(Settings({"MEMORY_RESUME_HOURS": "2"})) == 7200
+    assert resume_window_s(Settings({"MEMORY_RESUME_HOURS": "2", "MEMORY_RESUME_MINUTES": "10"})) == 600

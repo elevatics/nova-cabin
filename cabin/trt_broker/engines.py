@@ -35,6 +35,7 @@ class EngineSpec:
     draft_top_k: int | None = None
     verify_tokens: int | None = None
     context_cache: bool = True
+    cache_snapshots: int = 0
     preemption: str = "pause"
     cache_max_gb: float = DEFAULT_CACHE_MAX_GB
     enable_thinking: bool = False
@@ -65,7 +66,10 @@ def llm_kwargs(spec: EngineSpec, cache_dir: str) -> dict[str, Any]:
         "engine_cache_max_size_gb": spec.cache_max_gb,
     }
     if spec.context_cache:
-        kw["context_cache_config"] = {"enabled": True}
+        cache_cfg: dict[str, Any] = {"enabled": True}
+        if spec.role == "main" and spec.cache_snapshots > 0:
+            cache_cfg["max_snapshots"] = spec.cache_snapshots
+        kw["context_cache_config"] = cache_cfg
     if spec.ifb:
         kw.update(enable_in_flight_batching=True, scheduling_policy="priority",
                   preemption=spec.preemption,
@@ -128,6 +132,7 @@ def specs_from_settings(cfg) -> list[EngineSpec]:
             verify_tokens=_optional_int(cfg, "TRT_MAIN_VERIFY_TOKENS"),
             preemption=cfg.get("TRT_MAIN_PREEMPTION", "pause"),
             cache_max_gb=cap,
+            cache_snapshots=int(cfg.num("TRT_MAIN_CACHE_SNAPSHOTS", 24)),
             enable_thinking=think,
         ),
     }

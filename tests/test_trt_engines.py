@@ -431,3 +431,19 @@ def test_daemon_build_warns_for_old_main_model(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="nova.trt"):
         daemon_mod._build_engines(cfg, False, None)
     assert "old/main-model" in caplog.text
+
+
+def test_llm_kwargs_snapshot_budget_only_for_main():
+    main = EngineSpec("main", "m", max_batch_size=4, ifb=True, cache_snapshots=24)
+    assert llm_kwargs(main, "/c")["context_cache_config"] == {"enabled": True, "max_snapshots": 24}
+    unset = EngineSpec("main", "m", max_batch_size=4, ifb=True)
+    assert llm_kwargs(unset, "/c")["context_cache_config"] == {"enabled": True}
+    side = EngineSpec("vlm", "m", cache_snapshots=24)
+    assert llm_kwargs(side, "/c")["context_cache_config"] == {"enabled": True}
+
+
+def test_main_snapshot_budget_from_settings(tmp_path, monkeypatch):
+    main = specs_from_settings(settings_with(tmp_path, monkeypatch))[-1]
+    assert main.cache_snapshots == 24
+    off = specs_from_settings(settings_with(tmp_path, monkeypatch, TRT_MAIN_CACHE_SNAPSHOTS="0"))[-1]
+    assert llm_kwargs(off, "/c")["context_cache_config"] == {"enabled": True}

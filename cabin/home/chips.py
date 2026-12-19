@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from ..memory import resume_window_s
 from .comfort import warm_seat
 from .greeting import greeting, is_weekend, prompt_line
 from .news import NewsPicker
@@ -17,7 +18,6 @@ MAX_CHIPS = 4
 LABEL_CHARS = 28
 WEEKEND_MILES = 30
 WEEKEND_KM = 50
-MEMORY_RESUME_DEFAULT_H = 4.0
 WEEKEND_TEMPLATE = (
     "Weekend plan within {range} {units} of {city}: newly opened well-reviewed restaurants and cafes, "
     "films showing now with reviews, parks and outdoor or adventure spots, and the weekend weather. "
@@ -58,8 +58,7 @@ def _memory_topic(engine) -> str:
     session, store = getattr(memory, "session", None), getattr(memory, "store", None)
     if session is None or store is None:
         return ""
-    hours = engine.cfg.num("MEMORY_RESUME_HOURS", MEMORY_RESUME_DEFAULT_H)
-    if time.time() - session.updated_at > hours * 3600:
+    if time.time() - session.updated_at > resume_window_s(engine.cfg):
         return ""
     try:
         return " ".join(str(store.summary(session.id) or "").split())

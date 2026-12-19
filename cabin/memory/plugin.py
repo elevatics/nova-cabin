@@ -10,12 +10,13 @@ log = logging.getLogger("memory.plugin")
 
 def install(engine) -> None:
     if not engine.sim and engine.cfg.flag("MEMORY", True):
-        from . import Memory
+        from . import RESUME_TURNS, Memory, resume_window_s
         try:
             engine.memory = Memory(
                 engine, driver_id=engine.cfg.get("DRIVER_ID", "driver"),
                 budget_tokens=int(engine.cfg.num("MEMORY_BUDGET_TOKENS", 3500)),
-                resume_s=engine.cfg.num("MEMORY_RESUME_HOURS", 4) * 3600, defer=True)
+                resume_s=resume_window_s(engine.cfg),
+                resume_turns=int(engine.cfg.num("MEMORY_RESUME_TURNS", RESUME_TURNS)), defer=True)
         except Exception:
             log.exception("memory unavailable; continuing without it")
             engine.memory = None

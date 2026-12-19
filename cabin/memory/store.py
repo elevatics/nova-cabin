@@ -582,7 +582,9 @@ class SessionStore:
                               (session_id, after_id)).fetchall()
         return [{"turn_id": i, "role": r, "content": t, "ts": ts} for i, r, t, ts in rows]
 
-    def load_messages(self, session_id: int, budget_tokens: int = DEFAULT_BUDGET_TOKENS) -> list[dict]:
+    def load_messages(self, session_id: int, budget_tokens: int = DEFAULT_BUDGET_TOKENS,
+                      max_turns: int = 0) -> list[dict]:
+        """Replay a session; ``max_turns`` > 0 keeps only the last that many user turns, cut on a user message."""
         with self._tx() as db:
             upto = db.execute("SELECT summary_upto FROM sessions WHERE id=?", (session_id,)).fetchone()
             rows = db.execute("SELECT turn_no, role, text, tool_calls, tool_results FROM turns "
@@ -611,7 +613,15 @@ class SessionStore:
             for new, c in renamed:
                 messages.append({"role": "tool", "tool_call_id": new,
                                  "content": results[c["id"]].get("content", "")})
+        if max_turns > 0:
+            messages = _last_turns(messages, max_turns)
         return _fit(messages, budget_tokens)
+
+
+def _last_turns(messages: list[dict], n: int) -> list[dict]:
+    """The last ``n`` user turns with their replies and tool exchanges, starting on a user message."""
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    return messages[starts[-n]:] if len(starts) > n else messages
 
 
 def _fit(messages: list[dict], budget_tokens: int) -> list[dict]:
