@@ -25,7 +25,8 @@ class Daemon:
 
     def __init__(self, **kw):
         self.users = kw.get("users", ["u1"])
-        self.available = kw.get("available", True)
+        self.available = kw.get("available", True)     # /users: false while an operation holds the device
+        self.present = kw.get("present", True)         # /status: the camera is plugged in and its SDK loads
         self.enroll_reply = kw.get("enroll", {"matched": True, "user_id": "u-new", "spoof_detected": False,
                                               "status": "Success", "available": True, "latency_ms": 12.0})
         self.auth_reply = kw.get("auth", {"authenticated": True, "driver_id": "u1", "confidence": 0.9,
@@ -40,6 +41,8 @@ class Daemon:
         path = request.url.path
         if path == "/api/faceid/users":
             return httpx.Response(200, json={"users": self.users, "available": self.available})
+        if path == "/api/faceid/status":
+            return httpx.Response(200, json={"available": self.present, "backend": "f455"})
         if path == "/api/faceid/enroll":
             return httpx.Response(200, json=self.enroll_reply)
         if path == "/api/faceid/remove":
@@ -85,8 +88,14 @@ def test_busy_enroll_is_a_failed_result_not_an_error():
     assert not res.matched and res.status == "Busy" and res.available is False
 
 
-def test_unavailable_camera_probe():
-    client, _ = make_client(Daemon(available=False))
+def test_camera_presence_ignores_a_busy_device():
+    client, daemon = make_client(Daemon(available=False))        # an enroll or scan holds the device
+    assert client.device_present() is True
+    assert all(c[1] != "/api/faceid/users" for c in daemon.calls)
+
+
+def test_unplugged_camera_probe():
+    client, _ = make_client(Daemon(present=False))
     assert client.device_present() is False
 
 

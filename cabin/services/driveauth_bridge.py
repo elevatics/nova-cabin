@@ -131,7 +131,7 @@ class RemoteFaceClient:
 
     def device_present(self) -> bool:
         try:
-            return bool(self._sync_request("GET", "/api/faceid/users", None, 5.0).get("available"))
+            return bool(self._sync_request("GET", "/api/faceid/status", None, 5.0).get("available"))
         except Exception as exc:  # noqa: BLE001
             log.debug("remote F455 presence probe failed: %s", exc)
             return False

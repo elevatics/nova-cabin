@@ -82,7 +82,10 @@ class FaceEnroll:
         except ValueError as exc:
             log.warning("remote face camera off: %s", exc)
             return None
-        return RemoteFaceClient(pc) if pc is not None else None
+        if pc is None:
+            log.warning("remote Face ID is on but no peripheral URL is set; using the local camera")
+            return None
+        return RemoteFaceClient(pc)
 
     @staticmethod
     def _local_client(cfg):
