@@ -371,12 +371,12 @@ def test_quick_close_open_gives_each_poller_its_own_fetcher_and_frames_keep_flow
     cam = FakeCamera(remote=True)
     opened: list[object] = []
     closed: list[object] = []
-    busy = threading.Lock()
     overlaps: list[int] = []
 
     def remote_open():
         loop = asyncio.new_event_loop()
         opened.append(loop)
+        busy = threading.Lock()  # one fetch at a time per loop; pollers run side by side on their own loops
 
         def fetch() -> bytes | None:
             if not busy.acquire(blocking=False):  # a shared loop would be "already running" here
@@ -405,6 +405,7 @@ def test_quick_close_open_gives_each_poller_its_own_fetcher_and_frames_keep_flow
     feed.close()
     assert _eventually(lambda: len(closed) == 2)
     assert not feed.running
+    assert overlaps == []
 
 
 def test_remote_cam_fetcher_opens_a_loop_and_client_per_call_and_closes_them(monkeypatch) -> None:

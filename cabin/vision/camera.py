@@ -42,6 +42,7 @@ class Camera:
         self._stamp = 0.0
         self.stall_s = STALL_S
         self._lock = threading.Lock()
+        self._life = threading.Lock()      # start() and stop() never interleave
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -83,7 +84,11 @@ class Camera:
             return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
     def start(self) -> None:
-        if self._thread is not None or self._remote:
+        with self._life:
+            self._start()
+
+    def _start(self) -> None:
+        if self.muted or self._thread is not None or self._remote:
             return
         source = self._source()
         if source is None:
@@ -113,6 +118,9 @@ class Camera:
         if not cap.isOpened():
             cap.release()
             log.info("camera %s did not open", source)
+            return
+        if self.muted:                               # muted while the device was opening
+            cap.release()
             return
         self.ok = True
         self._frame = None
@@ -157,7 +165,7 @@ class Camera:
 
     def latest(self, max_age_s: float | None = 2.0) -> np.ndarray | None:
         """The newest frame, or None when the camera is down or the frame is older than ``max_age_s``."""
-        if not self.ok:
+        if self.muted or not self.ok:
             return None
         with self._lock:
             frame, stamp = self._frame, self._stamp
@@ -177,6 +185,10 @@ class Camera:
             return None if self._frame is None else time.monotonic() - self._stamp
 
     def stop(self) -> None:
+        with self._life:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
         self._stop.set()
         t, self._thread = self._thread, None
         if t is not None:

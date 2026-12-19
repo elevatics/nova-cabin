@@ -122,7 +122,11 @@ def install(engine) -> None:
                 if not camera.ok and not getattr(camera, "muted", False):
                     await asyncio.to_thread(camera.stop)
                     await asyncio.to_thread(camera.start)
-        if not camera.ok or getattr(camera, "muted", False):
+        if getattr(camera, "muted", False):
+            if camera.ok:                                # muted while it was restarting
+                await asyncio.to_thread(camera.stop)
+            return None
+        if not camera.ok:
             return None
         return await asyncio.to_thread(camera.latest)
 
