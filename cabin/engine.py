@@ -49,7 +49,14 @@ from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
 from .services.maps import Maps
-from .prompt_prefix import hint_note, neutralise_live_tags, prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
+from .prompt_prefix import (
+    hint_note,
+    neutralise_live_tags,
+    prime_enabled,
+    seal_live_context,
+    stable_tool_order,
+    static_prefix_enabled,
+)
 from .orchestra import OFFLINE_LINE, OFFLINE_REPEAT_S, is_ambiguous_failure, is_connection_error
 from .stt import make_stt
 from .telemetry import genai, otel
