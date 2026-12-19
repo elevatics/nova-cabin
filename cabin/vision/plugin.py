@@ -17,6 +17,8 @@ from .vlm import DEFAULT_IDLE_S, QUESTIONS, make_vlm
 
 log = logging.getLogger("vision")
 
+CAMERA_UNAVAILABLE = "cabin camera unavailable"
+
 SCENE_TOOL = {
     "type": "function",
     "function": {
@@ -81,8 +83,6 @@ def install(engine) -> None:
     except TypeError:
         camera = Camera()
     camera.start()
-    if not camera.ok:
-        return
     engine.camera = camera
     tracker = HailoFaceTracker()
     engine.face_tracker = tracker
@@ -108,14 +108,21 @@ def install(engine) -> None:
         engine.dms = dms_loop
         supervisor.add("dms", dms_loop.run, restart="transient")
 
+    async def live_frame():
+        """The newest full-resolution frame; a camera that was down is restarted first."""
+        if not camera.ok:
+            await asyncio.to_thread(camera.stop)
+            await asyncio.to_thread(camera.start)
+        if not camera.ok:
+            return None
+        return await asyncio.to_thread(camera.latest)
+
     tools = getattr(engine, "tools", None)
     if tools is not None:
         async def cabin_scene_ask(question_id: str, question: str | None = None):
-            if not camera.ok:
-                return {"error": "cabin camera unavailable"}, None, None
-            frame = camera.latest()
+            frame = await live_frame()
             if frame is None:
-                return {"error": "no camera frame available"}, None, None
+                return {"error": CAMERA_UNAVAILABLE}, None, None
             try:
                 label = await vlm.ask(frame, question_id, free_text=question)
             except (ValueError, FileNotFoundError, ImportError, RuntimeError, TimeoutError, httpx.HTTPError) as exc:
@@ -123,11 +130,9 @@ def install(engine) -> None:
             return {"question_id": question_id, "label": label}, None, None
 
         async def cabin_snapshot_remember(note: str = "", question: str = ""):
-            if not camera.ok:
-                return {"error": "cabin camera unavailable"}, None, None
-            frame = camera.latest()
+            frame = await live_frame()
             if frame is None:
-                return {"error": "no camera frame available"}, None, None
+                return {"error": CAMERA_UNAVAILABLE}, None, None
 
             # Caption via VLM (falls back to canned seat_items prompt if vehicle is moving)
             q_txt = (question or "").strip() or "Describe the objects or items visible in the cabin concisely."
