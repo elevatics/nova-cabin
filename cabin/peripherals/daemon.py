@@ -674,12 +674,13 @@ class LocalPeripheralProvider:
             if self._f455_enrolling:
                 return {**unavailable, "status": "Busy"}
             self._f455_enrolling = True
-        # Enroll has priority: new scans are refused and a running one is cancelled so the device frees up.
-        self.faceid_cancel()
-        if not self._f455_lock.acquire(timeout=self._f455_enroll_wait_s):
-            self._f455_enrolling = False
-            return {**unavailable, "status": "Busy"}
+        locked = False
         try:
+            # Enroll has priority: new scans are refused and a running one is cancelled so the device frees up.
+            self.faceid_cancel()
+            locked = self._f455_lock.acquire(timeout=self._f455_enroll_wait_s)
+            if not locked:
+                return {**unavailable, "status": "Busy"}
             return _sanitize_faceid(self._f455().enroll(user_id, timeout_s).public())
         except ValueError:
             raise
@@ -688,7 +689,8 @@ class LocalPeripheralProvider:
             return unavailable
         finally:
             self._f455_enrolling = False
-            self._f455_lock.release()
+            if locked:
+                self._f455_lock.release()
 
     def faceid_cancel(self) -> dict[str, Any]:
         client = self._f455_client

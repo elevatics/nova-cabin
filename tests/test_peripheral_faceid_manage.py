@@ -387,3 +387,23 @@ def test_remove_and_cancel_require_auth() -> None:
             assert tc.post("/api/faceid/cancel").status_code == 401
     finally:
         prov._stop.set()
+
+
+def test_enroll_clears_the_flag_when_cancel_raises() -> None:
+    fake = FakeF455()
+    prov = _provider(fake)
+
+    def boom() -> dict[str, Any]:
+        raise RuntimeError("cancel exploded")
+
+    prov.faceid_cancel = boom  # type: ignore[method-assign]
+    try:
+        res = prov.faceid_enroll("carol", 5.0)
+        assert res["status"] == "Unavailable" and res["available"] is False
+        assert prov._f455_enrolling is False
+        assert prov._f455_lock.acquire(blocking=False)
+        prov._f455_lock.release()
+        res = prov.faceid_authenticate(1.0)
+        assert res["authenticated"] is True and res["status"] == "Success"
+    finally:
+        prov._stop.set()
