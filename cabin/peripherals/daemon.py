@@ -962,7 +962,12 @@ def create_app(
         if not jpg:
             raise HTTPException(status_code=503, detail="camera_unavailable")
         if width is not None or quality is not None:
-            jpg = await asyncio.to_thread(_resize_jpeg, jpg, width, quality)
+            try:
+                jpg = await asyncio.to_thread(_resize_jpeg, jpg, width, quality)
+            except ModuleNotFoundError as exc:
+                if exc.name != "PIL":
+                    raise
+                raise HTTPException(status_code=503, detail="frame_resize_unavailable: Pillow is not installed") from exc
             if jpg is None:
                 raise HTTPException(status_code=503, detail="camera_unavailable")
         if (format or "jpeg").lower() == "json":

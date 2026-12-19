@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -17,6 +18,7 @@ from ..peripherals.client import PeripheralClient, PeripheralConfig
 
 log = logging.getLogger("vision.camera")
 
+POWER_TIMEOUT_S = 2.0              # bound on one camera power request to the peripheral daemon
 STALL_S = 3.0                      # no good frame for this long and the camera is reported down
 BY_ID = Path("/dev/v4l/by-id")
 
@@ -30,11 +32,14 @@ class Camera:
     def __init__(self, match: str = "Logi_Webcam", size: tuple[int, int] = (640, 480),
                  fps: float = 2, by_id_dir: Path = BY_ID, *, cfg=None,
                  peripheral_client: PeripheralClient | None = None,
-                 fetch_jpeg_fn: Callable[[], bytes | None] | None = None) -> None:
+                 fetch_jpeg_fn: Callable[[], bytes | None] | None = None,
+                 remote_power_fn: Callable[[str], None] | None = None) -> None:
         self.match, self.size, self.fps, self._by_id = match, size, fps, by_id_dir
         self._cfg = cfg
         self._peripheral = peripheral_client
         self._fetch_jpeg_fn = fetch_jpeg_fn
+        self._remote_power_fn = remote_power_fn
+        self._power_pool: ThreadPoolExecutor | None = None
         self._remote = False
         self.ok = False
         self.muted = False                 # the user switched the camera off; nothing may restart it
@@ -83,6 +88,39 @@ class Camera:
         with Image.open(io.BytesIO(jpg)) as im:
             return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
+    def _post_power(self, action: str) -> None:
+        """Ask the peripheral daemon to power its camera ``start`` or ``stop``; never raises."""
+        try:
+            if self._remote_power_fn is not None:
+                self._remote_power_fn(action)
+                return
+            peripheral = self._peripheral
+            if peripheral is None:
+                return
+            resp = httpx.post(
+                f"{peripheral.base_url}/api/camera/{action}",
+                headers=peripheral.auth_headers(),
+                verify=peripheral.tls_ca or True,
+                timeout=POWER_TIMEOUT_S,
+            )
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("remote camera %s failed: %s", action, exc)
+
+    def _power_remote(self, action: str) -> None:
+        """Queue a power request on one worker so callers (sync or on an event loop) never wait on the network."""
+        if self._remote_power_fn is None and self._peripheral is None:
+            return
+        if self._power_pool is None:
+            self._power_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-power")
+        self._power_pool.submit(self._post_power, action)
+
+    def flush_remote_power(self, timeout: float = 5.0) -> None:
+        """Wait until queued power requests have completed."""
+        pool = self._power_pool
+        if pool is not None:
+            pool.submit(lambda: None).result(timeout=timeout)
+
     def start(self) -> None:
         with self._life:
             self._start()
@@ -101,6 +139,7 @@ class Camera:
                 if self._fetch_jpeg_fn is not None or self._peripheral is not None:
                     self._remote = True
                     self.ok = True
+                    self._power_remote("start")
                     log.info("using on-demand remote camera feed via peripheral bridge")
                     return
             log.info("no camera matching %r", self.match)
@@ -193,5 +232,7 @@ class Camera:
         t, self._thread = self._thread, None
         if t is not None:
             t.join(timeout=2.0)
-        self._remote = False
+        was_remote, self._remote = self._remote, False
         self.ok = False
+        if was_remote:
+            self._power_remote("stop")

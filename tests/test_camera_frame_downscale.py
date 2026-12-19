@@ -106,3 +106,22 @@ def test_client_sends_params_only_when_given() -> None:
 
     asyncio.run(run())
     assert seen == ["", "max_w=640&q=75", "q=50"]
+
+
+def test_missing_pillow_downscale_is_503_and_passthrough_unchanged(monkeypatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_pil(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ModuleNotFoundError("No module named 'PIL'", name="PIL")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_pil)
+    jpg = _jpeg(640, 480)
+    resp = _get(jpg, "?max_w=320")
+    assert resp.status_code == 503
+    assert "pillow" in resp.json()["detail"].lower()
+    plain = _get(jpg)
+    assert plain.status_code == 200 and plain.content == jpg
