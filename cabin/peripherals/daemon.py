@@ -211,6 +211,7 @@ class LocalPeripheralProvider:
         self._f455_client: Any = None
         self._f455_lock = threading.Lock()
         self._f455_wait_s = 2.0
+        self._f455_enrolling = False
         self._cap_format: dict[str, Any] | None = None
 
         self._stop = threading.Event()
@@ -587,7 +588,7 @@ class LocalPeripheralProvider:
 
     def _faceid_authenticate(self, timeout_s: float) -> dict[str, Any]:
         if self._f455_ready():
-            if not self._f455_lock.acquire(blocking=False):
+            if self._f455_enrolling:
                 return {
                     "authenticated": False,
                     "driver_id": None,
@@ -597,6 +598,8 @@ class LocalPeripheralProvider:
                     "status": "Busy",
                     "reason": "busy",
                 }
+            if not self._f455_lock.acquire(timeout=max(0.0, timeout_s) + self._f455_wait_s):
+                return self._f455_unavailable_auth()
             try:
                 res = self._f455().authenticate(timeout_s)
                 matched = bool(getattr(res, "matched", False))
@@ -618,6 +621,10 @@ class LocalPeripheralProvider:
                 log.warning("F455 SDK authenticate failed: %s", exc)
             finally:
                 self._f455_lock.release()
+        return self._f455_unavailable_auth()
+
+    @staticmethod
+    def _f455_unavailable_auth() -> dict[str, Any]:
         return {
             "authenticated": False,
             "driver_id": None,
@@ -663,6 +670,7 @@ class LocalPeripheralProvider:
             return unavailable
         if not self._f455_lock.acquire(blocking=False):
             return {**unavailable, "status": "Busy"}
+        self._f455_enrolling = True
         try:
             return _sanitize_faceid(self._f455().enroll(user_id, timeout_s).public())
         except ValueError:
@@ -671,6 +679,7 @@ class LocalPeripheralProvider:
             log.warning("F455 enroll failed: %s", exc)
             return unavailable
         finally:
+            self._f455_enrolling = False
             self._f455_lock.release()
 
     def faceid_cancel(self) -> dict[str, Any]:

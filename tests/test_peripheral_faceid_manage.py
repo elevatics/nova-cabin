@@ -47,6 +47,8 @@ class FakeF455:
     users: list[str] = field(default_factory=lambda: ["alice", "bob"])
     gate: threading.Event | None = None
     entered: threading.Event = field(default_factory=threading.Event)
+    auth_gate: threading.Event | None = None
+    auth_entered: threading.Event = field(default_factory=threading.Event)
     cancelled: int = 0
     enrolled: list[tuple[str, float]] = field(default_factory=list)
 
@@ -68,6 +70,9 @@ class FakeF455:
         return FakeResult(matched=True, user_id=user_id, status="Success", latency_ms=12.0)
 
     def authenticate(self, timeout_s: float) -> FakeResult:
+        self.auth_entered.set()
+        if self.auth_gate is not None and not self.auth_gate.is_set():
+            self.auth_gate.wait(5.0)
         return FakeResult(matched=True, user_id="alice", status="Success")
 
     def cancel(self) -> None:
@@ -263,3 +268,43 @@ def test_client_methods_hit_the_endpoints() -> None:
     ]
     assert b'"user_id":"a"' in seen[1][2].replace(b" ", b"") and b"20.0" in seen[1][2]
     assert b'"user_id":"a"' in seen[2][2].replace(b" ", b"")
+
+
+def test_authenticate_waits_for_another_authenticate() -> None:
+    fake = FakeF455(auth_gate=threading.Event())
+    prov = _provider(fake)
+    first: dict[str, Any] = {}
+    second: dict[str, Any] = {}
+    t1 = threading.Thread(target=lambda: first.update(prov.faceid_authenticate(5.0)))
+    t2 = threading.Thread(target=lambda: second.update(prov.faceid_authenticate(5.0)))
+    try:
+        t1.start()
+        assert fake.auth_entered.wait(2.0)
+        t2.start()
+        t2.join(0.3)
+        assert t2.is_alive()  # waiting for the lock, not refused
+        fake.auth_gate.set()  # type: ignore[union-attr]
+        t1.join(3.0)
+        t2.join(3.0)
+        assert first["authenticated"] is True
+        assert second["authenticated"] is True and second["status"] == "Success"
+    finally:
+        fake.auth_gate.set()  # type: ignore[union-attr]
+        prov._stop.set()
+
+
+def test_authenticate_gives_up_with_unavailable_when_the_wait_runs_out() -> None:
+    fake = FakeF455(auth_gate=threading.Event())
+    prov = _provider(fake)
+    prov._f455_wait_s = 0.05
+    t1 = threading.Thread(target=lambda: prov.faceid_authenticate(0.5))
+    try:
+        t1.start()
+        assert fake.auth_entered.wait(2.0)
+        res = prov.faceid_authenticate(0.0)
+        assert res["authenticated"] is False and res["available"] is False
+        assert res["reason"] == "f455_unavailable"
+    finally:
+        fake.auth_gate.set()  # type: ignore[union-attr]
+        t1.join(3.0)
+        prov._stop.set()
