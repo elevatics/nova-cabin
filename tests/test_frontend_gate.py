@@ -3,6 +3,7 @@ import struct
 
 import numpy as np
 
+from cabin.config import Settings
 from cabin.frontend.gate import DriverGate, DriverGateStage, XvfDoa
 from cabin.frontend.worker import Context
 
@@ -147,3 +148,34 @@ def test_defaults_leave_the_chain_untouched():
     from cabin.frontend import FrontEnd
     fe = FrontEnd(Settings({}), lambda e: None, stages=[VadStage(lambda f, p: (None, 0.0))])
     assert not any(type(s).__name__ in ("DriverGateStage", "WakeStage") for s in fe.stages)
+
+
+def _gate_front(cfg):
+    from types import SimpleNamespace
+
+    from cabin import audio
+    return SimpleNamespace(cfg=Settings(cfg), stages=[audio.VadStage(lambda f, p: (None, 0.0))], stats={})
+
+
+def test_install_gate_logs_mode_off(caplog):
+    import logging
+
+    from cabin.frontend.gate import install_gate
+    with caplog.at_level(logging.INFO, logger="frontend.gate"):
+        install_gate(_gate_front({"DRIVER_GATE": "off"}))
+    assert any("driver gate: off" in r.getMessage() for r in caplog.records)
+
+
+def test_install_gate_logs_doa_mode(caplog):
+    import logging
+
+    from cabin.frontend.gate import install_gate
+
+    class NoDoa:
+        error = "x"
+
+        def start(self):
+            return False
+    with caplog.at_level(logging.INFO, logger="frontend.gate"):
+        install_gate(_gate_front({"DRIVER_GATE": "doa", "DRIVER_ZONE_DEG": "40"}), doa=NoDoa())
+    assert any("driver gate: doa" in r.getMessage() and "40" in r.getMessage() for r in caplog.records)

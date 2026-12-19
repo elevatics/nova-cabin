@@ -376,6 +376,11 @@ def install_gate(front_end, *, transcribe=None, required=None, doa: XvfDoa | Non
         mode = "off"
     phrases = split_phrases(cfg.get("WAKE_WORD"))
     front_end.stats.update(driver_gate=mode if mode == "off" else "pending", wake=bool(phrases))
+    if mode == "off":
+        log.info("driver gate: off")
+    else:
+        log.info("driver gate: %s (bearing %g deg, zone +/-%g deg)", mode,
+                 cfg.num("DRIVER_BEARING_DEG", 0.0), abs(cfg.num("DRIVER_ZONE_DEG", 40.0)))
     if mode == "off" and not phrases:
         return
     vad = stages[at]

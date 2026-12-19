@@ -83,3 +83,19 @@ def test_reference_tap_matches_played_samples(monkeypatch):
 def test_reference_tap_idle_is_zeros():
     tap = audio.ReferenceTap()
     assert not tap.read(1600).any()
+
+
+def test_unmatched_input_device_warns_with_requested_name(monkeypatch, caplog):
+    import logging
+    _patch(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="audio"):
+        audio.resolve_device("no-such-mic")
+    assert any("no-such-mic" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_matched_input_device_does_not_warn(monkeypatch, caplog):
+    import logging
+    _patch(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="audio"):
+        audio.resolve_device("XVF3800")
+    assert not any("matches" in r.getMessage() for r in caplog.records)

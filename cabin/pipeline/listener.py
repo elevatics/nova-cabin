@@ -97,6 +97,7 @@ class ListenerEngine(Protocol):
 
     def emit(self, kind: str, value: object) -> None: ...
     def wake_required(self) -> bool: ...
+    def voice_opens_turn(self) -> bool: ...
     def voice_started(self) -> None: ...      # the driver began speaking while idle or listening
     def voice_stopped(self) -> None: ...      # speech ended; the text is on its way
     def voice_barge_in(self) -> None: ...     # the driver spoke over the assistant
@@ -222,7 +223,7 @@ class EngineBridge(FrameProcessor):
         eng = self._engine
         self.vad_stop_at = None
         if eng.state == "idle":
-            if eng.handsfree and eng.voice_ok:
+            if eng.voice_opens_turn():
                 eng.voice_started()
         elif eng.state == "listening":
             eng.voice_started()

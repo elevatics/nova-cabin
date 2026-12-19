@@ -873,6 +873,8 @@ def resolve_device(spec: str, *, kind: str = "input"):
     want = spec.lower()
     usable = [(i, str(d["name"])) for i, d in enumerate(devices) if d.get(key, 0) > 0]
     named = [(i, n) for i, n in usable if want in n.lower()]
+    if not named:
+        log.warning("audio: no %s device matches %r; falling back to the default device", kind, spec)
     if not shared:
         return named[0][0] if named else spec
     for i, n in named:

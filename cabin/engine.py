@@ -177,6 +177,7 @@ class Engine:
         self.closers: list[Callable[[], Awaitable[None]]] = []
         self._level_tick = 0
         self.handsfree = cfg.get("LISTEN_MODE", "handsfree").lower() == "handsfree"
+        self.ptt = cfg.get("TALK_MODE", "handsfree").strip().lower() == "ptt"
         self.barge_in = cfg.flag("BARGE_IN", True)
         self.barge_verify_s = max(0.0, cfg.num("BARGE_VERIFY_S", VERIFY_TIMEOUT_S))
         self.wake = cfg.get("WAKE_WORD").lower().strip()
@@ -291,7 +292,7 @@ class Engine:
             "stt": self.stt.label if self.stt else ("Nemotron (streaming)" if self.listener else "—"), "tts": self.tts.label if self.tts else "—",
             "maps": self.maps.label, "search": self.search.label,
             "mic": self.mic.available, "speaker": self.player.available, "voice": self.voice_ok,
-            "handsfree": self.handsfree, "sim": self.sim})
+            "handsfree": self.handsfree and not self.ptt, "sim": self.sim})
         self.emit("vehicle", self.vehicle.snapshot())
         if self.sim:
             from .sim import Autopilot
@@ -831,6 +832,16 @@ class Engine:
         except Exception:                                            # noqa: BLE001
             return True
 
+    def voice_opens_turn(self) -> bool:
+        """True when speech heard while idle may open a turn. Push-to-talk needs a tap first, except
+        in the follow-up window or while a checkout, code or confirmation is open."""
+        if not (self.handsfree and self.voice_ok):
+            return False
+        if not self.ptt:
+            return True
+        from .frontend.plugin import followup, otp_pending
+        return otp_pending(self) or followup(self)
+
     def voice_started(self, remote: bool = False) -> None:
         self._user_activity("you spoke")
         if self.speaker is not None and self.state in ("idle", "listening"):
@@ -1070,7 +1081,7 @@ class Engine:
             elif not self._heard_speech and time.monotonic() - self._listen_armed_at > 7.0:
                 self._abort_listen("")
         elif st == "idle":
-            if ev == "start" and self.handsfree and self.voice_ok:
+            if ev == "start" and self.voice_opens_turn():
                 self._user_activity("you spoke")
                 self._begin_listen(heard=True, onset_t=getattr(self.vad, "last_onset_t", 0.0))
         elif st in ("thinking", "speaking"):
