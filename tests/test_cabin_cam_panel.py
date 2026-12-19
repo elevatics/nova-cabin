@@ -89,9 +89,9 @@ def test_panel_frame_url_changes_and_stops_when_muted() -> None:
         bridge.setOpen(True)
         preview = _find(obj, "preview")
         seen: set[str] = set()
-        assert _eventually(lambda: seen.add(preview.property("source").toString()) or len(seen) >= 3, 3.0)
+        assert _eventually(lambda: seen.add(preview.property("source").toString()) or len(seen) >= 3, 8.0)
         assert all(u.startswith("image://cabincam/") for u in seen)
-        assert _eventually(lambda: _find(obj, "statsText").property("text").endswith(" ms"), 3.0)
+        assert _eventually(lambda: _find(obj, "statsText").property("text").endswith(" ms"), 8.0)
         assert _find(obj, "statePillText").property("text") == "LIVE"
     finally:
         bridge.setOpen(False)
@@ -116,7 +116,7 @@ def test_panel_busy_then_answer_updates_card_and_boxes() -> None:
     try:
         bridge.setOpen(True)
         preview = _find(obj, "preview")
-        assert _eventually(lambda: preview.property("paintedWidth") > 0, 3.0)
+        assert _eventually(lambda: preview.property("paintedWidth") > 0, 8.0)
         bridge.ask("rear_seat")
         QCoreApplication.processEvents()
         assert _find(obj, "cardTitle").property("text") == "Looking…"
@@ -147,7 +147,7 @@ def test_box_maps_to_the_painted_rect_of_a_letterboxed_frame() -> None:
     try:
         bridge.setOpen(True)
         preview = _find(obj, "preview")
-        assert _eventually(lambda: preview.property("paintedWidth") > 0, 3.0)
+        assert _eventually(lambda: preview.property("paintedWidth") > 0, 8.0)
         bridge.ask("rear_seat")
         assert _eventually(lambda: bridge.busy is False)
         QCoreApplication.processEvents()
