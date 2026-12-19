@@ -205,6 +205,7 @@ def install(engine) -> None:
         finally:
             try:
                 camera.stop()
+                await asyncio.to_thread(camera.flush_remote_power, 2.0)
             finally:
                 await tracker.stop()
 

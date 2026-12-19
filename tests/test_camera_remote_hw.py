@@ -165,3 +165,38 @@ def test_no_frame_fetch_after_stop_is_submitted() -> None:
     t.join(5)
     cam.flush_remote_power()
     assert events == ["get", "stop"]
+
+
+def test_plugin_close_flushes_the_queued_stop(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from cabin.config import Settings
+    from cabin.vision import plugin as vision_plugin
+
+    calls: list[str] = []
+    gate = threading.Event()
+
+    def slow(action: str) -> None:
+        gate.wait(0.3)
+        calls.append(action)
+
+    cam = Camera(fetch_jpeg_fn=lambda: None, remote_power_fn=slow)
+
+    class _Vlm:
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vision_plugin, "Camera", lambda cfg=None: cam)
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: SimpleNamespace(stop=lambda: asyncio.sleep(0)))
+    monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _Vlm())
+    eng = SimpleNamespace(cfg=Settings({"VISION": "on"}), messages=[], system_extra=[], intercepts=[],
+                          closers=[], llm=None, emit=lambda k, v: None)
+    vision_plugin.install(eng)
+    cam.start()
+
+    async def run() -> None:
+        for closer in eng.closers:
+            await closer()
+
+    asyncio.run(run())
+    assert calls[-1] == "stop"
