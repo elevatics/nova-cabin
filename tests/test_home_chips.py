@@ -258,3 +258,16 @@ async def test_plugin_subscribes_once_and_day_brief_tap_does_not_block():
     await asyncio.wait_for(eng.action_handlers["home_chip"]({"id": "day_brief"}), 1.0)
     gate.set()
     await eng.closers[0]()
+
+
+def test_resume_topic_honours_the_older_hours_key():
+    import time
+    from cabin.config import Settings
+    from cabin.home.chips import _memory_topic
+    sess = SimpleNamespace(id=1, updated_at=time.time() - 2 * 3600)
+    store = SimpleNamespace(summary=lambda sid: "tractor brief")
+    eng = SimpleNamespace(memory=SimpleNamespace(session=sess, store=store))
+    eng.cfg = Settings({"MEMORY_RESUME_HOURS": "4"})
+    assert _memory_topic(eng) == "tractor brief"
+    eng.cfg = Settings({})
+    assert _memory_topic(eng) == ""

@@ -21,6 +21,7 @@ ERROR_REPLY = "(error)"     # assistant placeholder the engine stores when a tur
 RESUME_MINUTES = 30
 RESUME_TURNS = 6
 RESUME_WINDOW_S = RESUME_MINUTES * 60
+RESUME_FIT_FRACTION = 0.6   # restored history fills this share of the budget, leaving room for live turns before compaction
 
 
 def resume_window_s(cfg) -> float:
@@ -118,7 +119,8 @@ class Memory:
         last = store.last_session(self.driver_id)
         if last and time.time() - last.updated_at < self._resume_s:
             session = last
-            self.engine.messages = store.load_messages(last.id, self.budget, self._resume_turns)
+            self.engine.messages = store.load_messages(
+                last.id, int(self.budget * RESUME_FIT_FRACTION), self._resume_turns)
             self._mined_id = store.max_turn_id(last.id)
         else:
             session = store.open_session(self.driver_id)
@@ -330,6 +332,7 @@ class Memory:
             if card and rows:
                 rows[-1]["cards"] = [card]
             self._enqueue(self.session.id, rows)
+            self.session.updated_at = time.time()
             self._turns_since_mine += 1
             if self._turns_since_mine >= MINE_EVERY_TURNS:
                 self._turns_since_mine = 0

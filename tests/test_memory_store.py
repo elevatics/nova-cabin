@@ -363,3 +363,35 @@ def test_resume_window_setting_precedence():
     assert resume_window_s(Settings({})) == 1800
     assert resume_window_s(Settings({"MEMORY_RESUME_HOURS": "2"})) == 7200
     assert resume_window_s(Settings({"MEMORY_RESUME_HOURS": "2", "MEMORY_RESUME_MINUTES": "10"})) == 600
+
+
+def test_restore_leaves_room_before_compaction(brain, tmp_path):
+    from cabin.memory.compaction import estimate_tokens
+    rig = brain(llm=ScriptedLLM([("text", "ok")]), planner=True)
+    s = SessionStore(tmp_path / "m.db")
+    sess = s.open_session("d")
+    for i in range(10):
+        s.record_turn(sess.id, "user", f"q{i} " + "x" * 400, [], [], [])
+        s.record_turn(sess.id, "assistant", "a" * 400, [], [], [])
+    eng = rig.eng
+    mem = Memory(eng, tmp_path / "m.db", driver_id="d", budget_tokens=600)
+    restored = [dict(m) for m in eng.messages]
+    assert restored and estimate_tokens(restored) <= 600 * 0.6
+    live = [{"role": "user", "content": "what time is it"}, {"role": "assistant", "content": "It is noon."},
+            {"role": "user", "content": "and the weather"}, {"role": "assistant", "content": "Sunny, mild."}]
+    eng.messages.extend(live)
+    assert estimate_tokens(eng.messages) <= mem.budget
+    mem.schedule_compact()
+    assert mem._compacting is None and eng.messages[:len(restored)] == restored
+
+
+def test_session_stamp_advances_with_live_turns(brain, tmp_path):
+    eng, sess, mem = _resume(brain, tmp_path, 25 * 60, resume_s=1800, resume_turns=6)
+    before = mem.session.updated_at
+
+    async def go():
+        eng.messages.extend([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+        mem.record_turn(len(eng.messages) - 2)
+        await mem.flush()
+    run(go())
+    assert mem.session.updated_at > before + 20 * 60
