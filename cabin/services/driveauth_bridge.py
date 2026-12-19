@@ -7,12 +7,13 @@ build is retried at the next checkout.
 """
 from __future__ import annotations
 
+import asyncio
 import collections
 import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +113,69 @@ class RemoteFaceClient:
     def __init__(self, client: PeripheralClient, *, sync_client: Any = None) -> None:
         self.client = client
         self._sync_client = sync_client
+        self.hub = None  # the preview hub lives in the daemon process; frames come from its preview endpoint
+
+    def _sync_request(self, method: str, path: str, body: dict[str, Any] | None, timeout_s: float) -> dict[str, Any]:
+        """One blocking call to the daemon; raises on any transport or HTTP failure."""
+        url = f"{self.client.base_url}{path}"
+        headers = self.client.auth_headers()
+        kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout_s}
+        if body is not None:
+            kwargs["json"] = body
+        if self._sync_client is not None:
+            resp = self._sync_client.request(method, url, **kwargs)
+        else:
+            resp = httpx.request(method, url, verify=self.client.tls_ca or True, **kwargs)
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
+
+    def device_present(self) -> bool:
+        try:
+            return bool(self._sync_request("GET", "/api/faceid/users", None, 5.0).get("available"))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 presence probe failed: %s", exc)
+            return False
+
+    def list_users(self) -> list[str]:
+        try:
+            return [str(u) for u in self._sync_request("GET", "/api/faceid/users", None, 5.0).get("users") or []]
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 list failed: %s", exc)
+            return []
+
+    def remove_user(self, user_id: str) -> bool:
+        try:
+            return bool(self._sync_request("POST", "/api/faceid/remove", {"user_id": user_id}, 5.0).get("removed"))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 remove failed: %s", exc)
+            return False
+
+    def cancel(self) -> None:
+        try:
+            self._sync_request("POST", "/api/faceid/cancel", None, 5.0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 cancel failed: %s", exc)
+
+    def enroll(self, user_id: str, timeout_s: float = 30.0) -> Any:
+        """Enroll on the camera; an F455Result, unavailable rather than raising when the daemon is unreachable."""
+        from driveos.biometrics.f455 import F455Result
+
+        try:
+            res = self._sync_request("POST", "/api/faceid/enroll",
+                                     {"user_id": user_id, "timeout_s": timeout_s}, float(timeout_s) + 5.0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("remote F455 enroll failed: %s", exc)
+            return F455Result(status="Unavailable", available=False)
+        matched = bool(res.get("matched"))
+        uid = res.get("user_id")
+        return F455Result(
+            matched=matched,
+            user_id=str(uid) if (matched and uid is not None) else None,
+            spoof_detected=bool(res.get("spoof_detected")),
+            status=str(res.get("status") or ("Success" if matched else "Unavailable")),
+            available=bool(res.get("available", True)),
+            latency_ms=float(res.get("latency_ms") or 0.0),
+        )
 
     async def status(self) -> dict[str, Any]:
         return await self.client.faceid_status()
@@ -159,11 +223,24 @@ class RemoteFaceClient:
         )
 
 
+class RemoteFaceRung:
+    """The rung-shaped state the phone-change gate steers: the client, the last scan and an expected-user hook.
+
+    ``_expected`` is None until a caller installs one; installed, it names the only user whose face is accepted
+    (a result of None then refuses every face), the same contract as the on-device F455 rung."""
+
+    def __init__(self, client: RemoteFaceClient) -> None:
+        self.client = client
+        self.last: RemoteFaceScan | None = None
+        self._expected: Callable[[], str | None] | None = None
+
+
 class RemoteFaceVerifier:
     """Face-ID verifier backed by ``RemoteFaceClient`` (biometric templates stay on Pi F455)."""
 
     def __init__(self, face_client: RemoteFaceClient) -> None:
         self.client = face_client
+        self.rung = RemoteFaceRung(face_client)
         self.available = True
         self._host: Any = None
 
@@ -172,7 +249,7 @@ class RemoteFaceVerifier:
 
     async def verify(self, timeout_s: float = 5.0) -> RemoteAuthResult:
         try:
-            res = await self.client.authenticate_async(timeout_s=timeout_s)
+            scan = await asyncio.to_thread(self.client.authenticate, timeout_s)
         except Exception as exc:  # noqa: BLE001
             log.warning("remote F455 authenticate failed: %s", exc)
             return RemoteAuthResult(
@@ -183,9 +260,15 @@ class RemoteFaceVerifier:
                 outcome="unavailable",
                 reason=type(exc).__name__,
             )
-        auth_ok = bool(res.get("authenticated"))
-        reason = str(res.get("reason") or ("matched" if auth_ok else "not_matched"))
-        outcome = "accept" if auth_ok else ("unavailable" if "unavailable" in reason else "impostor")
+        rung = self.rung
+        accepted = bool(scan.matched)
+        reason = scan.reason or ("matched" if accepted else "not_matched")
+        detail = "" if accepted else reason
+        if rung._expected is not None and accepted and scan.user_id != rung._expected():
+            accepted, reason, detail = False, "other_user", "That face doesn't belong to this profile."
+            scan = replace(scan, matched=False, status="OtherUser")
+        rung.last = scan
+        outcome = "accept" if accepted else ("unavailable" if (not scan.available or "unavailable" in reason) else "impostor")
         try:
             from driveos.biometrics.models import AuthTier
 
@@ -195,11 +278,11 @@ class RemoteFaceVerifier:
         return RemoteAuthResult(
             tier=tier,
             method="face",
-            success=auth_ok,
-            detail="" if auth_ok else reason,
+            success=accepted,
+            detail=detail,
             outcome=outcome,
-            driver_id=res.get("driver_id"),
-            confidence=float(res.get("confidence") or 0.0),
+            driver_id=scan.user_id if accepted else None,
+            confidence=scan.confidence,
             reason=reason,
         )
 

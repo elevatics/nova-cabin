@@ -62,12 +62,32 @@ class FaceEnroll:
         if self._service is None:
             cfg = biometrics_config(self.home)
             if self._client is None:
-                from driveos.biometrics.f455 import F455Client
-                self._client = F455Client(cfg.f455_lib)
+                self._client = self._remote_client() or self._local_client(cfg)
             self._service = FaceEnrollService(
                 SimpleNamespace(biometrics=cfg), _Host(self.engine), on_change=self._changed,
                 client=self._client, voice_active=self._voice_active)
         return self._service
+
+    def _remote_client(self):
+        """The Pi's camera over the peripheral daemon when the cabin runs with remote Face ID, else None."""
+        settings = getattr(self.engine, "cfg", None)
+        if settings is None:
+            return None
+        from ..peripherals.client import PeripheralClient, PeripheralConfig
+        from ..services.driveauth_bridge import RemoteFaceClient
+        if not PeripheralConfig.from_settings(settings).use_remote_faceid():
+            return None
+        try:
+            pc = PeripheralClient.from_settings(settings)
+        except ValueError as exc:
+            log.warning("remote face camera off: %s", exc)
+            return None
+        return RemoteFaceClient(pc) if pc is not None else None
+
+    @staticmethod
+    def _local_client(cfg):
+        from driveos.biometrics.f455 import F455Client
+        return F455Client(cfg.f455_lib)
 
     def _changed(self) -> None:
         """Called by the service on every stage change, on the loop or in a worker thread; re-reads the stores
