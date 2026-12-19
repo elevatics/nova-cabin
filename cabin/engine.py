@@ -49,7 +49,7 @@ from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
 from .services.maps import Maps
-from .prompt_prefix import hint_note, prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
+from .prompt_prefix import hint_note, neutralise_live_tags, prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
 from .orchestra import OFFLINE_LINE, OFFLINE_REPEAT_S, is_ambiguous_failure, is_connection_error
 from .stt import make_stt
 from .telemetry import genai, otel
@@ -1624,7 +1624,7 @@ class Engine:
             return
         if self.guard is not None:
             self.guard.begin_turn()
-        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "user", "content": neutralise_live_tags(user_text)})
         clip_tool_results(self.messages, int(self.cfg.num("TOOL_RESULT_KEEP_CHARS", TOOL_RESULT_KEEP_CHARS)))
         self._trim_history()
         while self.messages and self.messages[0]["role"] == "tool":       # never start on orphan tool msgs

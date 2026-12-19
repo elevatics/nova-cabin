@@ -40,6 +40,11 @@ def _block(live: str) -> str:
     return f"{LIVE_OPEN}\n{live}\n{LIVE_CLOSE}"
 
 
+def neutralise_live_tags(text: str) -> str:
+    """User-supplied text with the live block's tags escaped, so it can never pass for a sealed block."""
+    return text.replace(LIVE_OPEN, "&lt;live_context&gt;").replace(LIVE_CLOSE, "&lt;/live_context&gt;")
+
+
 _BLOCK_RE = re.compile(re.escape(LIVE_OPEN) + r".*?" + re.escape(LIVE_CLOSE), re.DOTALL)
 _BLOCK_WITH_GAP_RE = re.compile(r"(?:\n\n)?" + _BLOCK_RE.pattern, re.DOTALL)
 
