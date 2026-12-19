@@ -205,8 +205,12 @@ class PeripheralClient:
         resp = await self._request("GET", "/api/faceid/preview", headers=self.auth_headers(), timeout=1.0)
         return bytes(resp.content) if resp.status_code == 200 and resp.content else None
 
-    async def get_camera_frame(self) -> bytes:
-        resp = await self._request("GET", "/api/camera/frame", headers=self.auth_headers(), timeout=5.0)
+    async def get_camera_frame(self, max_w: int | None = None, q: int | None = None) -> bytes:
+        """The latest camera JPEG; ``max_w`` / ``q`` ask the daemon for a smaller preview frame."""
+        params = {k: v for k, v in (("max_w", max_w), ("q", q)) if v is not None}
+        resp = await self._request(
+            "GET", "/api/camera/frame", headers=self.auth_headers(), timeout=5.0, params=params or None
+        )
         return bytes(resp.content)
 
     async def camera_start(self) -> dict[str, Any]:

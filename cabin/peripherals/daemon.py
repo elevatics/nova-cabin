@@ -10,6 +10,7 @@ import asyncio
 import base64
 import glob
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -766,6 +767,41 @@ class LocalPeripheralProvider:
         return {"azimuth_deg": None, "speech_detected": False, "ts": time.time()}
 
 
+FRAME_MAX_W_RANGE = (160, 1920)
+FRAME_QUALITY_RANGE = (30, 95)
+FRAME_DEFAULT_QUALITY = 80
+
+
+def _bounded_int(raw: str | None, name: str, bounds: tuple[int, int]) -> int | None:
+    """Parse an optional integer query value, clamping it to ``bounds``; non-integers are a 400."""
+    if raw is None:
+        return None
+    from fastapi import HTTPException
+
+    try:
+        value = int(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be an integer") from None
+    return max(bounds[0], min(bounds[1], value))
+
+
+def _resize_jpeg(jpg: bytes, max_w: int | None, quality: int | None) -> bytes | None:
+    """Downscale to ``max_w`` (never upscaling, aspect kept) and re-encode; None when the frame cannot be decoded."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(jpg)) as im:
+            im.load()
+            img = im.convert("RGB")
+    except (OSError, ValueError):
+        return None
+    if max_w is not None and img.width > max_w:
+        img = img.resize((max_w, max(1, round(img.height * max_w / img.width))), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=quality if quality is not None else FRAME_DEFAULT_QUALITY)
+    return out.getvalue()
+
+
 def create_app(
     provider: LocalPeripheralProvider | Any,
     secret: str,
@@ -918,11 +954,17 @@ def create_app(
         return Response(content=frame, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/camera/frame")
-    async def camera_frame(request: Request, format: str = "jpeg"):
+    async def camera_frame(request: Request, format: str = "jpeg", max_w: str | None = None, q: str | None = None):
         check_token(auth.bearer(request.headers.get("authorization")))
+        width = _bounded_int(max_w, "max_w", FRAME_MAX_W_RANGE)
+        quality = _bounded_int(q, "q", FRAME_QUALITY_RANGE)
         jpg = await asyncio.to_thread(provider.camera_frame_jpeg)
         if not jpg:
             raise HTTPException(status_code=503, detail="camera_unavailable")
+        if width is not None or quality is not None:
+            jpg = await asyncio.to_thread(_resize_jpeg, jpg, width, quality)
+            if jpg is None:
+                raise HTTPException(status_code=503, detail="camera_unavailable")
         if (format or "jpeg").lower() == "json":
             return JSONResponse({"mime": "image/jpeg", "data_b64": base64.b64encode(jpg).decode("ascii")})
         return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
