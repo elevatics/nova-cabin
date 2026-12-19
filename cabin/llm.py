@@ -31,6 +31,7 @@ class ChatClient:
         self.http = http
         # The caller owns ``http`` and its lifetime; the daemon socket needs its own transport, shared per process.
         self._wire = shared_trt_async_http_client(conf["socket"], "voice_rt") if conf["provider"] == "trt_edgellm" else http
+        self._sock = conf.get("socket")
         self._cfg = cfg
         self.provider = conf["provider"]
         self.label = conf["label"]
@@ -65,6 +66,20 @@ class ChatClient:
             h["HTTP-Referer"] = "https://elevatics.ai/cabin-assistant"
             h["X-Title"] = "Cabin Assistant"
         return h
+
+    async def prime(self, messages: list[dict], tools: list[dict] | None = None) -> None:
+        """One-token request that makes the provider process ``messages`` + ``tools``; the reply is discarded.
+
+        On the TRT daemon it runs on the background lane, so it never holds up a voice request."""
+        wire = shared_trt_async_http_client(self._sock, "bg_bot") if self.provider == "trt_edgellm" else self._wire
+        body: dict = {"model": self.model, "messages": messages, "stream": False, "max_tokens": 1}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        r = await wire.post(f"{self.base}/chat/completions", json=body, headers=self._headers(),
+                            timeout=httpx.Timeout(60, connect=10))
+        if r.status_code >= 400:
+            raise LLMError(f"{self.label} {r.status_code}: {r.text[:200]}")
 
     async def stream(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncIterator[tuple]:
         red = get_redactor()

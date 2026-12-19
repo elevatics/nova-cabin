@@ -82,9 +82,9 @@ def _tool(name):
 def test_system_prefix_is_byte_identical_across_minutes_and_gps(monkeypatch):
     rig = Rig(llm=None, schemas=[_tool("b_tool"), _tool("a_tool")], LLM_PROVIDER="trt_edgellm")
     eng = rig.eng
-    eng.messages.append({"role": "user", "content": "find a shop"})
     snaps = []
     for minute, lat, lon, pct in ((5, 49.1951, 16.6068, 80.0), (47, 50.0755, 14.4378, 41.0)):
+        eng.messages[:] = [{"role": "user", "content": "find a shop"}]
         monkeypatch.setattr(cabin_tools, "local_now", lambda v, m=minute: dt.datetime(2026, 1, 2, 9, m))
         eng.vehicle.fix_state, eng.vehicle.lat, eng.vehicle.lon, eng.vehicle.battery_pct = "fix", lat, lon, pct
         eng.system_extra = [f"Shop order open, total {minute} EUR."]
@@ -99,7 +99,7 @@ def test_system_prefix_is_byte_identical_across_minutes_and_gps(monkeypatch):
         assert "Battery" in last and "Shop order open" in last
         assert "Now:" not in msgs[0]["content"] and "Battery" not in msgs[0]["content"]
     assert "Battery 80%" in snaps[0][2][-1]["content"] and "Battery 41%" in snaps[1][2][-1]["content"]
-    assert all(LIVE_OPEN not in str(m["content"]) for m in eng.messages)
+    assert eng.messages[-1]["content"] == snaps[1][2][-1]["content"]
 
 
 def test_legacy_prompt_unchanged_when_off():
@@ -158,7 +158,9 @@ def test_respond_sends_identical_system_and_tools_on_two_turns(monkeypatch):
     for seen, minute in zip(llm.seen, (5, 47)):
         newest_user = [m for m in seen if m["role"] == "user"][-1]["content"]
         assert f"question at {minute}" in newest_user and LIVE_OPEN in newest_user and "Now:" in newest_user
-    assert all(LIVE_OPEN not in str(m.get("content")) for m in eng.messages)
+    users = [m["content"] for m in eng.messages if m["role"] == "user"]
+    assert len(users) == 2 and all(u.count(LIVE_OPEN) == 1 for u in users)
+    assert eng.messages[-1:] == [{"role": "assistant", "content": "Ok."}]
 
 
 def test_respond_keeps_routing_and_legacy_system_when_off():

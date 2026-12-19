@@ -11,6 +11,8 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 
+from ..prompt_prefix import strip_live_context
+
 log = logging.getLogger("memory.compaction")
 
 KEEP_TURNS = 6
@@ -51,7 +53,7 @@ def _render(messages: list[dict]) -> str:
             if m.get("content"):
                 lines.append("assistant: " + str(m["content"]))
         else:
-            lines.append(f"{role}: {m.get('content') or ''}")
+            lines.append(f"{role}: {strip_live_context(m.get('content')) or ''}")
     return "\n".join(lines)
 
 

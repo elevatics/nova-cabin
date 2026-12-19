@@ -3,9 +3,14 @@
 The Edge-LLM daemon reuses its KV cache for a byte-identical prompt prefix. The chat template renders the system
 message first and the tool block after it, so anything volatile in either one (the time, the GPS fix, a changing tool
 list) invalidates the whole prefix. With the static prefix on, the system message and the tool list are fixed and the
-volatile state travels in a ``<live_context>`` block on the newest user message of the request copy only.
+volatile state travels in a ``<live_context>`` block on the user message of the turn it belongs to.
+
+The block is written into the stored history when the turn's first request is built and never rendered again, so each
+request is the previous request, the reply and the new user message: the longest extension the daemon can restore.
 """
 from __future__ import annotations
+
+import re
 
 LIVE_OPEN = "<live_context>"
 LIVE_CLOSE = "</live_context>"
@@ -21,29 +26,95 @@ def static_prefix_enabled(cfg) -> bool:
     return cfg.get("LLM_PROVIDER", "openrouter").strip().lower() == "trt_edgellm"
 
 
+def prime_enabled(cfg) -> bool:
+    """``PROMPT_PRIMER``: ``auto`` (the TRT provider with the static prefix), ``on`` (any static prefix) or ``off``."""
+    mode = cfg.get("PROMPT_PRIMER", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off") or not static_prefix_enabled(cfg):
+        return False
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    return cfg.get("LLM_PROVIDER", "openrouter").strip().lower() == "trt_edgellm"
+
+
 def _block(live: str) -> str:
     return f"{LIVE_OPEN}\n{live}\n{LIVE_CLOSE}"
+
+
+_BLOCK_RE = re.compile(re.escape(LIVE_OPEN) + r".*?" + re.escape(LIVE_CLOSE), re.DOTALL)
+_BLOCK_WITH_GAP_RE = re.compile(r"(?:\n\n)?" + _BLOCK_RE.pattern, re.DOTALL)
+
+
+def has_live_context(content) -> bool:
+    """Whether a message's content already carries a live block."""
+    if isinstance(content, list):
+        return any(isinstance(p, dict) and LIVE_OPEN in str(p.get("text") or "") for p in content)
+    return isinstance(content, str) and LIVE_OPEN in content
+
+
+def strip_live_context(content):
+    """The content without its live block (for transcripts and summaries); other content is returned as it is."""
+    if isinstance(content, str):
+        return _BLOCK_WITH_GAP_RE.sub("", content) if LIVE_OPEN in content else content
+    if isinstance(content, list) and has_live_context(content):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and LIVE_OPEN in str(part.get("text") or ""):
+                rest = _BLOCK_WITH_GAP_RE.sub("", str(part["text"]))
+                if rest:
+                    parts.append({**part, "text": rest})
+            else:
+                parts.append(part)
+        return parts
+    return content
+
+
+def _with_block(content, live: str):
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": "\n\n" + _block(live)}]
+    return (content or "") + "\n\n" + _block(live)
+
+
+def _last_user(messages: list[dict]) -> int:
+    return next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), -1)
 
 
 def attach_live_context(messages: list[dict], live: str) -> list[dict]:
     """A new list whose last user message carries the live block; the inputs are not changed.
 
-    A history with no user message gets a trailing user message holding the block."""
+    A last user message that already carries a block is left alone. A history with no user message gets a trailing
+    user message holding the block."""
     out = list(messages)
     if not live:
         return out
-    for i in range(len(out) - 1, -1, -1):
-        msg = out[i]
-        if msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, list):
-            merged = [*content, {"type": "text", "text": "\n\n" + _block(live)}]
-        else:
-            merged = (content or "") + "\n\n" + _block(live)
-        out[i] = {**msg, "content": merged}
-        return out
-    out.append({"role": "user", "content": _block(live)})
+    i = _last_user(out)
+    if i < 0:
+        out.append({"role": "user", "content": _block(live)})
+    elif not has_live_context(out[i].get("content")):
+        out[i] = {**out[i], "content": _with_block(out[i].get("content"), live)}
+    return out
+
+
+def seal_live_context(messages: list[dict], live: str) -> None:
+    """Write the live block into the history's last user message, once; a message that has one keeps it."""
+    if not live:
+        return
+    i = _last_user(messages)
+    if i < 0:
+        messages.append({"role": "user", "content": _block(live)})
+    elif not has_live_context(messages[i].get("content")):
+        messages[i]["content"] = _with_block(messages[i].get("content"), live)
+
+
+def canonical_tool_turns(messages: list[dict]) -> list[dict]:
+    """The history with every assistant tool-call message in the shape the engine stores it (``content`` present).
+
+    The pipeline's context writes such a message without ``content`` during the turn, and the turn's end rewrites it
+    with ``content: null``; sending the one shape both times keeps the next request an extension of this one."""
+    out = []
+    for m in messages:
+        if m.get("role") == "assistant" and m.get("tool_calls") and "content" not in m:
+            m = {"role": "assistant", "content": None, **{k: v for k, v in m.items() if k != "role"}}
+        out.append(m)
     return out
 
 

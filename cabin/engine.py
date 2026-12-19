@@ -48,7 +48,7 @@ from .llm import ChatClient
 from .providers.wake import WakeMatcher, split_phrases
 from .services.info import Charging, Search, Weather
 from .services.maps import Maps
-from .prompt_prefix import attach_live_context, stable_tool_order, static_prefix_enabled
+from .prompt_prefix import prime_enabled, seal_live_context, stable_tool_order, static_prefix_enabled
 from .orchestra import OFFLINE_LINE, OFFLINE_REPEAT_S, is_ambiguous_failure, is_connection_error
 from .stt import make_stt
 from .telemetry import genai, otel
@@ -163,6 +163,7 @@ class Engine:
         self.speaker = None                    # SpeakerTagger: who is speaking, as a context line (brain/speaker_tag.py)
         self.planner = None
         self.memory = None
+        self._primer_task: asyncio.Task | None = None
         # shutdown seam: plugins append ``async fn() -> None``; stop() awaits them in reverse order
         self.closers: list[Callable[[], Awaitable[None]]] = []
         self._level_tick = 0
@@ -299,6 +300,7 @@ class Engine:
             self.emit("toast", "Add a speech-to-text key (Deepgram, OpenAI or Groq) for voice")
         self._set_state("idle", "")
         asyncio.create_task(self._ambient())
+        self.fire_primer()
 
     async def _ambient(self) -> None:
         """Status-bar outside temperature, refreshed every 15 minutes."""
@@ -311,6 +313,8 @@ class Engine:
             await asyncio.sleep(900)
 
     async def stop(self) -> None:
+        if self._primer_task is not None:
+            self._primer_task.cancel()
         if self._filler_warm is not None:
             self._filler_warm.cancel()
         if self.supervisor is not None:
@@ -1526,10 +1530,40 @@ class Engine:
         return static_prefix_enabled(self.cfg)
 
     def _request_messages(self, hint: str = "") -> list[dict]:
-        """The messages of one model request; the history itself is never changed."""
+        """The messages of one model request.
+
+        With the static prefix the turn's live block is written into its user message by the first request and stays
+        there, so the history is exactly what was sent and the next request extends this one."""
         if self._static_prefix():
-            return [self._static_system(), *attach_live_context(self.messages, self._live_context(hint))]
+            seal_live_context(self.messages, self._live_context(hint))
+            return [self._static_system(), *self.messages]
         return [self._system(hint), *self.messages]
+
+    def _trim_history(self) -> None:
+        """Keep the newest messages. With the static prefix the history may run half a window over before it is cut,
+        so a trim breaks the request prefix once per half window instead of every turn."""
+        cap = self.HISTORY * 4 if self.memory else self.HISTORY
+        if self._static_prefix() and len(self.messages) <= cap + cap // 2:
+            return
+        self.messages = self.messages[-cap:]
+
+    def fire_primer(self) -> None:
+        """Warm the daemon's cache with the static system message and tool list; never awaited by a turn."""
+        prime = getattr(self.llm, "prime", None)
+        if prime is None or not prime_enabled(self.cfg):
+            return
+        task = self._primer_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._primer_task = asyncio.ensure_future(self._prime(prime))
+
+    async def _prime(self, prime) -> None:
+        try:
+            await prime([self._static_system()], stable_tool_order(self.tools.schemas))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                       # noqa: BLE001
+            log.debug("prompt primer failed: %s", e)
 
     def _system(self, hint: str = "") -> dict:
         if self._static_prefix():
@@ -1580,7 +1614,7 @@ class Engine:
         if self.guard is not None:
             self.guard.begin_turn()
         self.messages.append({"role": "user", "content": user_text})
-        self.messages = self.messages[-(self.HISTORY * 4 if self.memory else self.HISTORY):]
+        self._trim_history()
         while self.messages and self.messages[0]["role"] == "tool":       # never start on orphan tool msgs
             self.messages.pop(0)
         turn_idx = len(self.messages) - 1

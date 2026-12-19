@@ -44,7 +44,7 @@ from pipecat.services.openrouter.llm import OpenRouterLLMService
 
 from ..config import Settings
 from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
-from ..prompt_prefix import attach_live_context
+from ..prompt_prefix import attach_live_context, canonical_tool_turns, seal_live_context
 from ..think_filter import ThinkStripper
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import shared_trt_async_http_client
@@ -224,7 +224,7 @@ class CabinLLMMixin:
                 messages.insert(0, system)
             params["messages"] = messages
         if self._live_factory is not None and params.get("messages"):
-            params["messages"] = attach_live_context(list(params["messages"]), self._live_factory())
+            params["messages"] = attach_live_context(canonical_tool_turns(params["messages"]), self._live_factory())
         if params.get("messages") and not self._bypass_pii:
             params["messages"] = get_redactor().redact_messages(list(params["messages"]))
         return params
@@ -294,6 +294,8 @@ class CabinLLMMixin:
     async def get_chat_completions(self, context):
         self.inference_count += 1
         self._served_reported = False
+        if self._live_factory is not None:
+            seal_live_context(context.messages, self._live_factory())
         if self.deadline is not None and time.monotonic() >= self.deadline:
             self.deadline_hit = True
             return _NormalisedStream(None)

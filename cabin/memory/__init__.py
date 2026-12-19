@@ -7,6 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from ..prompt_prefix import strip_live_context
 from .compaction import SUMMARY_PREFIX, compact, estimate_tokens
 from .markdown_sync import MarkdownMemorySync
 from .profile import ProfileStore, extract_facts, handle_memory_intent, profile_line
@@ -312,7 +313,7 @@ class Memory:
                 if role == "tool" and rows:
                     rows[-1]["tool_results"].append({"id": m.get("tool_call_id"), "content": m.get("content")})
                 elif role in ("user", "assistant"):
-                    rows.append({"role": role, "text": m.get("content"), "tool_results": [], "tool_calls": [
+                    rows.append({"role": role, "text": strip_live_context(m.get("content")), "tool_results": [], "tool_calls": [
                         {"id": c["id"], "name": c["function"]["name"], "arguments": c["function"]["arguments"]}
                         for c in m.get("tool_calls") or []]})
             if card and rows:
@@ -389,7 +390,14 @@ class Memory:
         if plan is None:
             return messages
         await self._apply_compact(*plan)
+        self._primer()
         return plan[0]
+
+    def _primer(self) -> None:
+        """The history was cut, so the cached prefix is gone: warm the static one again."""
+        fire = getattr(self.engine, "fire_primer", None)
+        if fire is not None:
+            fire()
 
     def schedule_compact(self) -> None:
         if self._compacting and not self._compacting.done():
@@ -416,6 +424,7 @@ class Memory:
             self.engine.messages = kept
             self._set_summary_slot(new)
             await asyncio.to_thread(self.store.set_summary, self.session.id, new, upto)
+            self._primer()
         except Exception:
             log.exception("compaction failed")
 
