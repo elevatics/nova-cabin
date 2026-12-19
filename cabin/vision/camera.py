@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from pathlib import Path
 
 import httpx
@@ -18,7 +18,9 @@ from ..peripherals.client import PeripheralClient, PeripheralConfig
 
 log = logging.getLogger("vision.camera")
 
-POWER_TIMEOUT_S = 2.0              # bound on one camera power request to the peripheral daemon
+POWER_ATTEMPTS = 3                 # a stop that fails is retried this many times in all
+POWER_RETRY_DELAY_S = 0.3
+POWER_TIMEOUT_S = 1.0              # bound on one camera power request to the peripheral daemon
 STALL_S = 3.0                      # no good frame for this long and the camera is reported down
 BY_ID = Path("/dev/v4l/by-id")
 
@@ -39,7 +41,11 @@ class Camera:
         self._peripheral = peripheral_client
         self._fetch_jpeg_fn = fetch_jpeg_fn
         self._remote_power_fn = remote_power_fn
-        self._power_pool: ThreadPoolExecutor | None = None
+        self._power_q: deque[str] = deque()
+        self._power_cv = threading.Condition()
+        self._power_busy = False
+        self._power_thread: threading.Thread | None = None
+        self._fetch_lock = threading.Lock()   # a frame GET in flight; the stop POST waits for it
         self._remote = False
         self.ok = False
         self.muted = False                 # the user switched the camera off; nothing may restart it
@@ -89,37 +95,64 @@ class Camera:
             return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
     def _post_power(self, action: str) -> None:
-        """Ask the peripheral daemon to power its camera ``start`` or ``stop``; never raises."""
-        try:
-            if self._remote_power_fn is not None:
-                self._remote_power_fn(action)
+        """Ask the peripheral daemon to power its camera ``start`` or ``stop``; raises on failure."""
+        if self._remote_power_fn is not None:
+            self._remote_power_fn(action)
+            return
+        peripheral = self._peripheral
+        if peripheral is None:
+            return
+        resp = httpx.post(
+            f"{peripheral.base_url}/api/camera/{action}",
+            headers=peripheral.auth_headers(),
+            verify=peripheral.tls_ca or True,
+            timeout=POWER_TIMEOUT_S,
+        )
+        resp.raise_for_status()
+
+    def _run_power(self, action: str) -> None:
+        attempts = POWER_ATTEMPTS if action == "stop" else 1
+        for n in range(attempts):
+            try:
+                if action == "stop":
+                    with self._fetch_lock:      # no frame GET may reopen the device after the stop
+                        self._post_power(action)
+                else:
+                    self._post_power(action)
                 return
-            peripheral = self._peripheral
-            if peripheral is None:
-                return
-            resp = httpx.post(
-                f"{peripheral.base_url}/api/camera/{action}",
-                headers=peripheral.auth_headers(),
-                verify=peripheral.tls_ca or True,
-                timeout=POWER_TIMEOUT_S,
-            )
-            resp.raise_for_status()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("remote camera %s failed: %s", action, exc)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("remote camera %s failed (%d/%d): %s", action, n + 1, attempts, exc)
+                if n + 1 < attempts:
+                    time.sleep(POWER_RETRY_DELAY_S)
+
+    def _power_worker(self) -> None:
+        while True:
+            with self._power_cv:
+                if not self._power_q:
+                    self._power_busy = False
+                    self._power_thread = None
+                    self._power_cv.notify_all()
+                    return
+                action = self._power_q.popleft()
+            self._run_power(action)
 
     def _power_remote(self, action: str) -> None:
-        """Queue a power request on one worker so callers (sync or on an event loop) never wait on the network."""
+        """Queue a power request for one worker so callers (sync or on an event loop) never wait on the network."""
         if self._remote_power_fn is None and self._peripheral is None:
             return
-        if self._power_pool is None:
-            self._power_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-power")
-        self._power_pool.submit(self._post_power, action)
+        with self._power_cv:
+            if action == "stop":
+                self._power_q = deque(a for a in self._power_q if a != "start")
+            self._power_q.append(action)
+            if self._power_thread is None:
+                self._power_busy = True
+                self._power_thread = threading.Thread(target=self._power_worker, name="camera-power", daemon=True)
+                self._power_thread.start()
 
     def flush_remote_power(self, timeout: float = 5.0) -> None:
         """Wait until queued power requests have completed."""
-        pool = self._power_pool
-        if pool is not None:
-            pool.submit(lambda: None).result(timeout=timeout)
+        with self._power_cv:
+            self._power_cv.wait_for(lambda: self._power_thread is None, timeout=timeout)
 
     def start(self) -> None:
         with self._life:
@@ -210,7 +243,8 @@ class Camera:
             frame, stamp = self._frame, self._stamp
         stale = frame is None or (max_age_s is not None and time.monotonic() - stamp > max_age_s)
         if self._remote and stale:
-            fresh = self._fetch_remote_frame()
+            with self._fetch_lock:
+                fresh = self._fetch_remote_frame() if self._remote and not self.muted else None
             if fresh is not None:
                 with self._lock:
                     self._frame, self._stamp = fresh, time.monotonic()

@@ -25,7 +25,9 @@ def test_start_after_stop_rearms_daemon() -> None:
     calls: list[str] = []
     cam = _cam(calls)
     cam.start()
+    cam.flush_remote_power()
     cam.stop()
+    cam.flush_remote_power()
     cam.start()
     cam.flush_remote_power()
     assert calls == ["start", "stop", "start"]
@@ -77,4 +79,88 @@ def test_stop_does_not_block_the_event_loop() -> None:
 
     asyncio.run(run())
     cam.flush_remote_power()
-    assert calls == ["start", "stop"]
+    assert calls[-1] == "stop"
+
+
+
+def test_failed_stop_is_retried_within_bound(monkeypatch) -> None:
+    import cabin.vision.camera as mod
+
+    monkeypatch.setattr(mod, "POWER_RETRY_DELAY_S", 0.01)
+    attempts: list[str] = []
+
+    def flaky(action: str) -> None:
+        attempts.append(action)
+        if action == "stop" and attempts.count("stop") < 3:
+            raise RuntimeError("lost")
+
+    cam = Camera(fetch_jpeg_fn=lambda: None, remote_power_fn=flaky)
+    cam.start()
+    cam.flush_remote_power()
+    cam.stop()
+    cam.flush_remote_power()
+    assert attempts.count("stop") == 3
+
+
+def test_stop_retries_are_bounded(monkeypatch) -> None:
+    import cabin.vision.camera as mod
+
+    monkeypatch.setattr(mod, "POWER_RETRY_DELAY_S", 0.01)
+    attempts: list[str] = []
+
+    def dead(action: str) -> None:
+        attempts.append(action)
+        raise RuntimeError("down")
+
+    cam = Camera(fetch_jpeg_fn=lambda: None, remote_power_fn=dead)
+    cam.start()
+    cam.flush_remote_power()
+    cam.stop()
+    cam.flush_remote_power()
+    assert attempts.count("stop") == mod.POWER_ATTEMPTS
+
+
+def test_stop_drops_a_queued_start() -> None:
+    gate = threading.Event()
+    calls: list[str] = []
+
+    def fn(action: str) -> None:
+        calls.append(action)
+        if len(calls) == 1:
+            gate.wait(5)
+
+    cam = Camera(fetch_jpeg_fn=lambda: None, remote_power_fn=fn)
+    cam.start()                        # first call occupies the worker
+    cam.stop()
+    cam.start()                        # queued behind it
+    cam.stop()                         # drops the queued start
+    gate.set()
+    cam.flush_remote_power()
+    assert calls == ["start", "stop", "stop"] or calls == ["start", "stop"]
+    assert calls.count("start") == 1
+
+
+def test_no_frame_fetch_after_stop_is_submitted() -> None:
+    events: list[str] = []
+    in_fetch = threading.Event()
+    release = threading.Event()
+
+    def fetch():
+        events.append("get")
+        in_fetch.set()
+        release.wait(5)
+        return None
+
+    cam = Camera(fetch_jpeg_fn=fetch, remote_power_fn=lambda a: events.append(a))
+    cam.start()
+    cam.flush_remote_power()
+    events.clear()
+    t = threading.Thread(target=lambda: cam.latest(max_age_s=0))
+    t.start()
+    assert in_fetch.wait(5)
+    cam.stop()
+    cam.latest(max_age_s=0)            # must not fetch: camera is stopped
+    release.set()
+    t.join(5)
+    cam.flush_remote_power()
+    assert events == ["get", "stop"]
