@@ -145,6 +145,9 @@ def test_plugin_registers_closer(monkeypatch, tmp_path):
         def stop(self):
             Cam.stopped = True
 
+        def flush_remote_power(self, timeout=None):
+            pass
+
     monkeypatch.setattr(plugin, "Camera", Cam)
     eng = SimpleNamespace(cfg=SimpleNamespace(get=lambda k, d="": d), closers=[])
     plugin.install(eng)
@@ -168,6 +171,9 @@ def test_closer_releases_camera_when_tracker_stop_fails(monkeypatch, mode):
 
         def stop(self):
             Cam.stopped = True
+
+        def flush_remote_power(self, timeout=None):
+            pass
 
     class Tracker:
         async def stop(self):

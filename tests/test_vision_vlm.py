@@ -131,6 +131,9 @@ def test_vlm_tool_is_t0_and_handles_missing_camera(monkeypatch):
         def stop(self):
             self.ok = False
 
+        def flush_remote_power(self, timeout=None):
+            pass
+
         def latest(self):
             return None
 
@@ -190,6 +193,9 @@ class _LateCam:
 
     def stop(self):
         self.ok = False
+
+    def flush_remote_power(self, timeout=None):
+        pass
 
     def latest(self, max_age_s=2.0):
         return self.frame if self.ok else None
