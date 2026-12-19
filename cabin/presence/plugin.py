@@ -229,6 +229,8 @@ def install(engine) -> None:
             camera = getattr(engine, "camera", None)
             if not want_on:
                 holder["camera_muted"] = True
+                if camera is not None:
+                    camera.muted = True
                 monitor.set_camera_muted(True)
                 if camera is not None:
                     await asyncio.to_thread(camera.stop)
@@ -237,6 +239,7 @@ def install(engine) -> None:
             else:
                 holder["camera_muted"] = False
                 if camera is not None:
+                    camera.muted = False
                     try:
                         await asyncio.wait_for(asyncio.to_thread(camera.start), CAMERA_OPEN_TIMEOUT_S)
                     except TimeoutError:

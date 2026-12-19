@@ -108,12 +108,21 @@ def install(engine) -> None:
         engine.dms = dms_loop
         supervisor.add("dms", dms_loop.run, restart="transient")
 
+    restart_lock: asyncio.Lock | None = None
+
     async def live_frame():
-        """The newest full-resolution frame; a camera that was down is restarted first."""
+        """The newest full-resolution frame; a camera that was down is restarted first, unless the user muted it."""
+        nonlocal restart_lock
+        if getattr(camera, "muted", False):
+            return None
         if not camera.ok:
-            await asyncio.to_thread(camera.stop)
-            await asyncio.to_thread(camera.start)
-        if not camera.ok:
+            if restart_lock is None:
+                restart_lock = asyncio.Lock()
+            async with restart_lock:
+                if not camera.ok and not getattr(camera, "muted", False):
+                    await asyncio.to_thread(camera.stop)
+                    await asyncio.to_thread(camera.start)
+        if not camera.ok or getattr(camera, "muted", False):
             return None
         return await asyncio.to_thread(camera.latest)
 

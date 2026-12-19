@@ -516,3 +516,57 @@ async def test_presence_interval_emits_toast_and_persists_across_reinstall(monke
     eng2 = make_eng()
     plugin.install(eng2)
     assert eng2.presence.recheck_min == 15
+
+
+@aio
+async def test_camera_toggle_mutes_the_scene_tools(monkeypatch, tmp_path):
+    from cabin.config import Settings
+    from cabin.events import EventBus
+    from cabin.orchestra import Supervisor
+    from cabin.vision import plugin as vision_plugin
+
+    class FakeCam(Reopenable):
+        def stop(self):
+            super().stop()
+            self.ok = False
+
+        def latest(self, max_age_s=2.0):
+            return np.zeros((8, 8, 3), np.uint8) if self.ok else None
+
+    class FakeTools:
+        def __init__(self):
+            self.handlers = {}
+
+        def extend(self, _schemas, handlers, _status=None):
+            self.handlers.update(handlers)
+
+    class Vlm:
+        async def ask(self, frame, qid, *, free_text=None):
+            return "bag"
+
+        async def close(self):
+            pass
+
+    cam = FakeCam(ok=True)
+    monkeypatch.setattr(vision_plugin, "Camera", lambda *a, **k: cam)
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", Tracker)
+    monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **k: Vlm())
+    bus = EventBus()
+    tools = FakeTools()
+    eng = SimpleNamespace(
+        cfg=Settings.load(tmp_path / "e.env"), events=bus, supervisor=Supervisor(bus), tools=tools,
+        face_tracker=Tracker(), system_extra=[], action_handlers={}, closers=[],
+        emit=lambda k, v: None, vehicle=SimpleNamespace(speed_mps=0.0),
+    )
+    vision_plugin.install(eng)
+    plugin.install(eng)
+    starts = cam.starts
+
+    await eng.action_handlers["camera_toggle"]({"enabled": False})
+    res, _, _ = await tools.handlers["cabin_scene_ask"]("rear_occupied")
+    assert res == {"error": "cabin camera unavailable"}
+    assert cam.starts == starts
+
+    await eng.action_handlers["camera_toggle"]({"enabled": True})
+    res, _, _ = await tools.handlers["cabin_scene_ask"]("rear_occupied")
+    assert res["label"] == "bag"

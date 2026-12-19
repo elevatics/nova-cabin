@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -160,7 +161,7 @@ def test_vlm_tool_is_t0_and_handles_missing_camera(monkeypatch):
     asyncio.run(eng.closers[0]())
 
 
-def _offline_engine(registered, cam, vision="on"):
+def _offline_engine(registered, vision="on"):
     class _Tools:
         def extend(self, schemas, handlers, status=None):
             registered["names"] = [s["function"]["name"] for s in schemas]
@@ -211,9 +212,9 @@ def test_vision_tools_register_when_camera_is_offline_and_retry_on_use(monkeypat
             cams.append(self)
 
     monkeypatch.setattr(vision_plugin, "Camera", _Cam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: SimpleNamespace(ok=False, stop=lambda: asyncio.sleep(0)))
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: _Tracker())
     monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _Vlm())
-    eng = _offline_engine(registered, None)
+    eng = _offline_engine(registered)
     vision_plugin.install(eng)
     cam = cams[0]
     assert registered["names"] == ["cabin_scene_ask", "cabin_snapshot_remember"]
@@ -238,8 +239,8 @@ def test_camera_up_but_no_frame_reports_unavailable(monkeypatch):
             self.up = True
 
     monkeypatch.setattr(vision_plugin, "Camera", _Cam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: SimpleNamespace(ok=False, stop=lambda: asyncio.sleep(0)))
-    eng = _offline_engine(registered, None)
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: _Tracker())
+    eng = _offline_engine(registered)
     vision_plugin.install(eng)
     res, _, _ = asyncio.run(registered["cabin_scene_ask"]("rear_occupied"))
     assert res == {"error": "cabin camera unavailable"}
@@ -248,6 +249,88 @@ def test_camera_up_but_no_frame_reports_unavailable(monkeypatch):
 def test_vision_off_registers_nothing(monkeypatch):
     registered: dict = {}
     monkeypatch.setattr(vision_plugin, "Camera", _LateCam)
-    eng = _offline_engine(registered, None, vision="off")
+    eng = _offline_engine(registered, vision="off")
     vision_plugin.install(eng)
     assert registered == {} and eng.closers == []
+
+
+class _Tracker:
+    ok = False
+
+    async def stop(self):
+        pass
+
+
+def test_muted_camera_is_never_restarted_and_unmute_retries(monkeypatch):
+    registered: dict = {}
+    cams: list = []
+
+    class _Cam(_LateCam):
+        muted = False
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            cams.append(self)
+
+    monkeypatch.setattr(vision_plugin, "Camera", _Cam)
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", _Tracker)
+    monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _OkVlm())
+    eng = _offline_engine(registered)
+    vision_plugin.install(eng)
+    cam = cams[0]
+    cam.up = True
+    cam.frame = np.zeros((8, 8, 3), np.uint8)
+    starts = cam.starts
+
+    cam.muted = True
+    for tool, args in (("cabin_scene_ask", ("rear_occupied",)), ("cabin_snapshot_remember", ())):
+        res, _, _ = asyncio.run(registered[tool](*args))
+        assert res == {"error": "cabin camera unavailable"}
+    assert cam.starts == starts
+
+    cam.muted = False
+    res, _, _ = asyncio.run(registered["cabin_scene_ask"]("rear_occupied"))
+    assert res["label"] == "two bags" and cam.starts == starts + 1
+
+
+def test_concurrent_tool_calls_restart_the_camera_once(monkeypatch):
+    registered: dict = {}
+    cams: list = []
+
+    class _Cam(_LateCam):
+        muted = False
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            cams.append(self)
+
+        def start(self):
+            time.sleep(0.05)
+            super().start()
+
+    monkeypatch.setattr(vision_plugin, "Camera", _Cam)
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", _Tracker)
+    monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _OkVlm())
+    eng = _offline_engine(registered)
+    vision_plugin.install(eng)
+    cam = cams[0]
+    cam.up = True
+    cam.frame = np.zeros((8, 8, 3), np.uint8)
+    boot_starts = cam.starts
+
+    async def both():
+        return await asyncio.gather(
+            registered["cabin_scene_ask"]("rear_occupied"), registered["cabin_scene_ask"]("rear_occupied")
+        )
+
+    results = asyncio.run(both())
+    assert all(r[0]["label"] == "two bags" for r in results)
+    assert cam.starts == boot_starts + 1
+
+
+class _OkVlm:
+    async def ask(self, frame, qid, *, free_text=None):
+        return "two bags"
+
+    async def close(self) -> None:
+        pass

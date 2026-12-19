@@ -37,6 +37,7 @@ class Camera:
         self._fetch_jpeg_fn = fetch_jpeg_fn
         self._remote = False
         self.ok = False
+        self.muted = False                 # the user switched the camera off; nothing may restart it
         self._frame: np.ndarray | None = None
         self._stamp = 0.0
         self.stall_s = STALL_S
