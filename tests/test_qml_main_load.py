@@ -98,3 +98,29 @@ def test_opening_one_panel_closes_the_other():
         engine.rootObjects()[0].deleteLater()
         engine.collectGarbage()
         QCoreApplication.processEvents()
+
+
+def test_dock_camera_key_opens_the_panel_and_paints_a_frame():
+    from PySide6.QtCore import QObject
+    from PySide6.QtQuick import QQuickItem
+
+    messages: list[str] = []
+    app, engine, ctrl, bridge = _load(messages)
+    try:
+        root = engine.rootObjects()[0]
+        dock = next(o for o in root.findChildren(QObject) if o.metaObject().indexOfSignal("appSelected(int,QString)") >= 0)
+        assert root.findChild(QQuickItem, "feedFrame") is None      # Loader inactive while closed
+        dock.appSelected.emit(0, "camera")
+        app.processEvents()
+        assert bridge.open is True
+        feed = root.findChild(QQuickItem, "feedFrame")
+        assert feed is not None and feed.property("width") > 0 and feed.property("visible") is True
+        assert root.findChild(QQuickItem, "preview").property("source").toString().startswith("image://cabincam/")
+        dock.appSelected.emit(0, "camera")
+        app.processEvents()
+        assert bridge.open is False
+        assert messages == []
+    finally:
+        engine.rootObjects()[0].deleteLater()
+        engine.collectGarbage()
+        QCoreApplication.processEvents()

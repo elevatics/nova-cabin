@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -24,6 +26,7 @@ log = logging.getLogger("cabin_cam")
 PREVIEW_MAX_W = 640
 PREVIEW_QUALITY = 75
 PREVIEW_INTERVAL_S = 0.1
+FPS_WINDOW_S = 2.0
 
 CAMERA_OFF_TEXT = "Camera is off"
 ANSWER_FAILED_TEXT = "Couldn't answer that"
@@ -73,6 +76,7 @@ class CabinCamFeed:
         self._interval_s = interval_s
         self._lock = threading.Lock()
         self._frame: bytes | None = None
+        self._stamps: deque[float] = deque(maxlen=64)
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
@@ -84,6 +88,17 @@ class CabinCamFeed:
     def latest(self) -> bytes | None:
         with self._lock:
             return self._frame
+
+    def stats(self) -> tuple[float, int]:
+        """``(frames per second over the last couple of seconds, age of the newest frame in ms or -1)``."""
+        now = time.monotonic()
+        with self._lock:
+            if self._frame is None or not self._stamps:
+                return 0.0, -1
+            recent = [t for t in self._stamps if now - t <= FPS_WINDOW_S]
+            age = int((now - self._stamps[-1]) * 1000)
+        span = max(now - recent[0], self._interval_s) if recent else FPS_WINDOW_S
+        return (len(recent) / span if recent else 0.0), age
 
     def open(self) -> None:
         with self._lock:
@@ -99,6 +114,7 @@ class CabinCamFeed:
                 self._stop.set()
             self._stop = None
             self._frame = None
+            self._stamps.clear()
 
     def _grab(self, remote: Callable[[], bytes | None] | None) -> bytes | None:
         camera = self._camera_fn()
@@ -129,6 +145,10 @@ class CabinCamFeed:
                     if stop.is_set():
                         return
                     self._frame = jpg
+                    if jpg is not None:
+                        self._stamps.append(time.monotonic())
+                    else:
+                        self._stamps.clear()
                 stop.wait(max(0.0, self._interval_s - (time.monotonic() - t0)))
         finally:
             try:
@@ -209,7 +229,8 @@ class CabinCamBridge(QObject):
         self._speed_kmh_fn = speed_kmh_fn
         self._open = False
         self._busy = False
-        self._answer: dict[str, str] = {}
+        self._active = ""
+        self._answer: dict[str, Any] = {}
         self._resolved.connect(self._on_resolved)
 
     def _g_open(self) -> bool:
@@ -226,6 +247,11 @@ class CabinCamBridge(QObject):
         return self._answer
 
     answer = Property("QVariantMap", _g_answer, notify=answerChanged)
+
+    def _g_active(self) -> str:
+        return self._active
+
+    activeChip = Property(str, _g_active, notify=busyChanged)
 
     @Slot(bool)
     def setOpen(self, on: bool) -> None:
@@ -249,11 +275,20 @@ class CabinCamBridge(QObject):
     def toggle(self) -> None:
         self.setOpen(not self._open)
 
-    def _set_answer(self, chip: str, text: str) -> None:
-        self._answer = {"chip": chip, "text": text}
+    @Slot(result="QVariantMap")
+    def previewStats(self) -> dict:
+        fps, age_ms = self._feed.stats()
+        return {"fps": round(fps, 1), "ageMs": age_ms}
+
+    def _set_answer(self, chip: str, text: str, objects: list[dict] | None = None,
+                    latency_ms: int = 0) -> None:
+        self._answer = {"chip": chip, "text": text, "summary": text, "objects": objects or [],
+                        "latency_ms": int(latency_ms), "ts": time.strftime("%H:%M:%S") if latency_ms else ""}
         self.answerChanged.emit()
 
     def _set_busy(self, busy: bool) -> None:
+        if not busy:
+            self._active = ""
         if self._busy != busy:
             self._busy = busy
             self.busyChanged.emit()
@@ -267,6 +302,7 @@ class CabinCamBridge(QObject):
         if qid == "free" and float(self._speed_kmh_fn() or 0.0) >= PARKED_MAX_KMH:
             self._set_answer(label, PARK_FIRST_TEXT)
             return
+        self._active = key
         self._set_busy(True)
         try:
             self._spawn(self._run(label, qid, free_text))
@@ -275,7 +311,7 @@ class CabinCamBridge(QObject):
             self._set_busy(False)
 
     async def _run(self, label: str, qid: str, free_text: str | None) -> None:
-        text = ANSWER_FAILED_TEXT
+        text, objects, latency_ms = ANSWER_FAILED_TEXT, [], 0
         try:
             vlm = self._vlm_fn()
             frame = await self._frame_fn() if vlm is not None else None
@@ -284,13 +320,22 @@ class CabinCamBridge(QObject):
             elif frame is None:
                 text = CAMERA_OFF_TEXT
             else:
-                text = await vlm.ask(frame, qid, free_text=free_text) or ANSWER_FAILED_TEXT
+                t0 = time.monotonic()
+                structured = getattr(vlm, "ask_structured", None)
+                if structured is not None:
+                    reply = await structured(frame, qid, free_text=free_text)
+                    text = str(reply.get("summary") or "") or ANSWER_FAILED_TEXT
+                    objects = list(reply.get("objects") or [])
+                else:
+                    text = await vlm.ask(frame, qid, free_text=free_text) or ANSWER_FAILED_TEXT
+                latency_ms = max(1, round((time.monotonic() - t0) * 1000))
         except Exception:
             log.exception("scene question failed")
-            text = ANSWER_FAILED_TEXT
-        self._resolved.emit(label, text)
+            text, objects, latency_ms = ANSWER_FAILED_TEXT, [], 0
+        self._resolved.emit(label, json.dumps({"text": text, "objects": objects, "latency_ms": latency_ms}))
 
     @Slot(str, str)
-    def _on_resolved(self, label: str, text: str) -> None:
-        self._set_answer(label, text)
+    def _on_resolved(self, label: str, payload: str) -> None:
+        data = json.loads(payload)
+        self._set_answer(label, data["text"], data["objects"], data["latency_ms"])
         self._set_busy(False)

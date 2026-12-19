@@ -146,7 +146,7 @@ class LoopThread:
 _FRAME = object()
 
 
-def _bridge(vlm, *, speed: float = 0.0, frame=_FRAME, loop: LoopThread | None = None):
+def _bridge(vlm, *, speed: float = 0.0, frame=_FRAME, loop: LoopThread | None = None, feed=None):
     QGuiApplication.instance() or QGuiApplication([])
     loop = loop or LoopThread()
     spawned: list[int] = []
@@ -158,7 +158,7 @@ def _bridge(vlm, *, speed: float = 0.0, frame=_FRAME, loop: LoopThread | None = 
     async def frame_fn():
         return frame
 
-    feed = CabinCamFeed(lambda: None, None, interval_s=0.01)
+    feed = feed or CabinCamFeed(lambda: None, None, interval_s=0.01)
     b = CabinCamBridge(feed, spawn=spawn, vlm_fn=lambda: vlm, frame_fn=lambda: frame_fn(),
                        speed_kmh_fn=lambda: speed)
     return b, spawned, loop
@@ -186,7 +186,9 @@ def test_chip_runs_one_background_task_and_publishes_the_answer() -> None:
         assert _eventually(lambda: b.busy is False)
         assert spawned == [1]
         assert vlm.calls == [("rear_occupied", None)]
-        assert b.answer == {"chip": "Rear Seat", "text": "answer:rear_occupied"}
+        assert b.answer["chip"] == "Rear Seat"
+        assert b.answer["text"] == b.answer["summary"] == "answer:rear_occupied"
+        assert b.answer["objects"] == [] and b.answer["latency_ms"] >= 1
     finally:
         loop.stop()
 
@@ -268,7 +270,7 @@ def test_unknown_chip_is_ignored() -> None:
         QTest.qWait(1)
 
 
-def _panel(presence: dict, driving: bool = False):
+def _panel(presence: dict, driving: bool = False, *, vlm=None, feed=None):
     from pathlib import Path
 
     from PySide6.QtCore import Property, QObject, QUrl, Signal
@@ -292,8 +294,8 @@ def _panel(presence: dict, driving: bool = False):
         isDriving = Property(bool, lambda self: self._d, notify=isDrivingChanged)
 
     loop = LoopThread()
-    vlm = FakeVlm()
-    bridge, _spawned, _ = _bridge(vlm, loop=loop)
+    vlm = vlm or FakeVlm()
+    bridge, _spawned, _ = _bridge(vlm, loop=loop, feed=feed)
     engine = QQmlEngine()
     engine.addImportPath(str(root / "qml"))
     engine.addImageProvider("icons", IconProvider())
@@ -340,9 +342,9 @@ def _find(item, name: str):
 
 def test_panel_badge_names_the_driver_or_says_unlinked_or_none() -> None:
     for presence, expect in (
-        ({"state": "driver", "name": "Asha", "f455": True, "camera": True}, "Asha  ·  F455 linked"),
-        ({"state": "unknown", "f455": False, "camera": True}, "Unlinked face  ·  F455 offline"),
-        ({"state": "empty", "camera": True}, "No driver  ·  F455 linked"),
+        ({"state": "driver", "name": "Asha", "f455": True, "camera": True}, "Driver: Asha"),
+        ({"state": "unknown", "f455": False, "camera": True}, "Unverified"),
+        ({"state": "empty", "camera": True}, "Unverified"),
     ):
         obj, bridge, _, loop, keep = _panel(presence)
         try:
