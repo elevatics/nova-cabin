@@ -346,3 +346,21 @@ async def test_stream_preempted_is_not_retried_and_retries_are_bounded(fake_fram
         await client.chat.completions.create(model="preempt_always", messages=MESSAGES)
     assert fake_frame_server.preempts == 1 + 4
     await client.close()
+
+
+@aio
+async def test_closing_one_lane_transport_leaves_the_shared_client_open(fake_frame_server):
+    from cabin.trt_broker.openai_transport import TrtAsyncTransport
+
+    a = TrtAsyncTransport(fake_frame_server.sock, lane="voice_rt")
+    b = TrtAsyncTransport(fake_frame_server.sock, lane="agent")
+    gen = a._client.chat_completions({"model": "slow", "stream": True})
+    assert (await gen.__anext__())["choices"][0]["delta"]["content"] == "Hel"
+    pending = asyncio.ensure_future(gen.__anext__())
+    await b.aclose()
+    await asyncio.sleep(0.1)
+    assert not pending.done()                       # not failed by the other lane closing
+    pending.cancel()
+    await asyncio.gather(pending, return_exceptions=True)
+    await gen.aclose()
+    await a._client.aclose()

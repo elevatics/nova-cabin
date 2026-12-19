@@ -332,6 +332,11 @@ class Engine:
                 await asyncio.wait_for(closer(), timeout_s)
             except Exception:                                        # noqa: BLE001
                 log.exception("closer failed")
+        try:
+            from .trt_broker.client import close_shared_clients
+            await close_shared_clients()
+        except Exception:                                            # noqa: BLE001
+            log.exception("closing shared trt clients failed")
         self.mic.close()
         self.player.close()
         await self.http.aclose()

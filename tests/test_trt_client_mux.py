@@ -241,3 +241,34 @@ def test_loops_alive_together_get_separate_connections(daemon):
     asyncio.run(main())
     assert results == [["o0"]] * 3
     assert daemon.connections == 2
+
+
+@aio
+async def test_oversize_request_fails_alone_while_a_stream_on_the_connection_completes(daemon):
+    from cabin.trt_broker.protocol import MAX_FRAME_BYTES
+
+    client = TrtClient(daemon.sock)
+    ga = client.chat_completions({"model": "gated:a"})
+    assert await _first(ga) == "a0"
+    big = {"model": "x", "messages": [{"role": "user", "content": "a" * (MAX_FRAME_BYTES + 1)}]}
+    with pytest.raises(TrtError) as e:
+        [c async for c in client.chat_completions(big)]
+    assert e.value.code == "frame_too_large"
+    daemon.release("a")
+    assert [_text(c) async for c in ga] == ["a1"]
+    assert daemon.connections == 1
+    await client.aclose()
+
+
+@aio
+async def test_close_shared_clients_closes_each_shared_client_once(daemon):
+    from cabin.trt_broker.client import close_shared_clients, shared_trt_client
+
+    client = shared_trt_client(daemon.sock)
+    gen = client.chat_completions({"model": "hold"})
+    assert await _first(gen) == "h0"
+    pending = asyncio.create_task(gen.__anext__())
+    await asyncio.sleep(0.05)
+    await close_shared_clients()
+    with pytest.raises(TrtError):
+        await pending

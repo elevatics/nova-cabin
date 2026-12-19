@@ -13,7 +13,6 @@ from cabin.trt_broker.protocol import (
     encode_frame,
     read_frame,
     read_frame_sync,
-    write_frame,
     write_frame_sync,
 )
 
@@ -89,8 +88,13 @@ class _Connection:
 
     async def send(self, obj: dict, sock_path: str) -> None:
         try:
+            data = encode_frame(obj)             # a request that cannot be framed fails alone
+        except ProtocolError as e:
+            raise _send_error(e, sock_path) from None
+        try:
             async with self._write_lock:
-                await write_frame(self._writer, obj)
+                self._writer.write(data)
+                await self._writer.drain()
         except (ProtocolError, OSError) as e:
             self._fail(TrtError("engine_error", "connection to the daemon was lost"))
             raise _send_error(e, sock_path) from None
@@ -221,6 +225,12 @@ def shared_trt_client(sock_path: str, connect_timeout: float = 2.0) -> TrtClient
     if key not in _SHARED:
         _SHARED[key] = TrtClient(sock_path, connect_timeout=connect_timeout)
     return _SHARED[key]
+
+
+async def close_shared_clients() -> None:
+    """Close every process-wide client once, at shutdown."""
+    for client in list(_SHARED.values()):
+        await client.aclose()
 
 
 def health_sync(sock_path: str, timeout: float = 2.0) -> dict:

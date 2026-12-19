@@ -167,7 +167,7 @@ class TrtAsyncTransport(httpx.AsyncBaseTransport):
         self._client = shared_trt_client(sock_path, connect_timeout)
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        """The client is process-wide and shared by every lane; it is closed once by ``close_shared_clients`` at engine shutdown."""
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
