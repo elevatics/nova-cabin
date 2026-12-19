@@ -286,6 +286,14 @@ class RoomTurnGate:
     def accepting_turns(self) -> bool:
         return self.state in ("idle", "listening") or self.barge_in
 
+    def voice_opens_turn(self) -> bool:
+        """Room speech heard while idle opens a turn; push-to-talk governs only the cabin microphone."""
+        return self.handsfree and self.voice_ok
+
+    def voice_barges_in(self) -> bool:
+        """Room speech may interrupt only a reply to a room turn, and only with ``barge_in``."""
+        return self.barge_in and self.voice_ok
+
     def emit(self, kind: str, value: object) -> None:
         if self.owns_turn:
             self._engine.emit(kind, value)
