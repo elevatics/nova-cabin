@@ -164,3 +164,80 @@ def test_box_maps_to_the_painted_rect_of_a_letterboxed_frame() -> None:
         bridge.setOpen(False)
         _release(obj, keep)
         loop.stop()
+
+
+def test_structured_failure_falls_back_to_plain_text_and_schema_rejection_is_remembered() -> None:
+    import httpx
+
+    from cabin.services import cabin_cam
+
+    class Rejecting(FakeVlm):
+        structured_calls = 0
+
+        async def ask_structured(self, *a, **k):
+            Rejecting.structured_calls += 1
+            req = httpx.Request("POST", "http://x/")
+            raise httpx.HTTPStatusError("bad", request=req, response=httpx.Response(422, request=req))
+
+    cabin_cam._structured_unsupported = False
+    vlm = Rejecting()
+    b, _, loop = _bridge(vlm)
+    try:
+        for key in ("rear_seat", "seat_items"):
+            b.ask(key)
+            assert _eventually(lambda: b.busy is False)
+            assert b.answer["objects"] == [] and b.answer["text"].startswith("answer:")
+        assert Rejecting.structured_calls == 1 and len(vlm.calls) == 2
+    finally:
+        cabin_cam._structured_unsupported = False
+        loop.stop()
+
+
+def test_transient_structured_error_does_not_disable_structured() -> None:
+    from cabin.services import cabin_cam
+
+    class Flaky(StructuredVlm):
+        n = 0
+
+        async def ask_structured(self, *a, **k):
+            Flaky.n += 1
+            if Flaky.n == 1:
+                raise RuntimeError("timeout")
+            return await super().ask_structured(*a, **k)
+
+    cabin_cam._structured_unsupported = False
+    b, _, loop = _bridge(Flaky())
+    try:
+        for _ in range(2):
+            b.ask("rear_seat")
+            assert _eventually(lambda: b.busy is False)
+        assert b.answer["objects"] == BOXES
+    finally:
+        loop.stop()
+
+
+def test_empty_structured_reply_uses_plain_text() -> None:
+    class Empty(FakeVlm):
+        async def ask_structured(self, *a, **k):
+            return {"summary": "", "objects": []}
+
+    b, _, loop = _bridge(Empty())
+    try:
+        b.ask("rear_seat")
+        assert _eventually(lambda: b.busy is False)
+        assert b.answer["text"] == "answer:rear_occupied"
+    finally:
+        loop.stop()
+
+
+def test_frame_id_only_changes_with_new_frames() -> None:
+    feed = _feed(64, 48)
+    first = feed.seq()
+    assert feed.seq() == first
+    feed.open()
+    try:
+        assert _eventually(lambda: feed.seq() > first)
+    finally:
+        feed.close()
+    after = feed.seq()
+    assert after > first and feed.seq() == after

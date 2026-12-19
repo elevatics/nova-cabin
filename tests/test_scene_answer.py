@@ -67,3 +67,13 @@ def test_finish_structured_publishes_the_summary_and_sanitizes_labels() -> None:
     assert out["summary"] == "A person sits."
     assert out["objects"][0]["label"] == "person"
     assert published == [("vlm.answer", {"question_id": "free", "label": "A person sits."})]
+
+
+def test_missing_summary_is_derived_from_labels_and_empty_object_stays_empty() -> None:
+    raw = json.dumps({"objects": [
+        {"label": "driver", "confidence": 0.9, "box": [0.1, 0.1, 0.5, 0.5]},
+        {"label": "bag", "confidence": 0.9, "box": [0.5, 0.5, 0.9, 0.9]},
+        {"label": "bag", "confidence": 0.8, "box": [0.2, 0.5, 0.4, 0.9]}]})
+    out = finish_structured("free", raw, Redactor(), None, redact=False)
+    assert out["summary"] == "Seen: driver, bag" and len(out["objects"]) == 3
+    assert finish_structured("free", "{}", Redactor(), None, redact=False) == {"summary": "", "objects": []}

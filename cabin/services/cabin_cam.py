@@ -43,6 +43,10 @@ CHIPS: dict[str, tuple[str, str, str | None]] = {
 }
 
 
+_SCHEMA_REJECTED = (400, 404, 405, 415, 422, 501)
+_structured_unsupported = False
+
+
 def _noop() -> None:
     return None
 
@@ -77,6 +81,7 @@ class CabinCamFeed:
         self._lock = threading.Lock()
         self._frame: bytes | None = None
         self._stamps: deque[float] = deque(maxlen=64)
+        self._seq = 0
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
@@ -88,6 +93,11 @@ class CabinCamFeed:
     def latest(self) -> bytes | None:
         with self._lock:
             return self._frame
+
+    def seq(self) -> int:
+        """Counter that changes whenever the cached frame does; never reset, so a reopen gets fresh ids."""
+        with self._lock:
+            return self._seq
 
     def stats(self) -> tuple[float, int]:
         """``(frames per second over the last couple of seconds, age of the newest frame in ms or -1)``."""
@@ -114,6 +124,7 @@ class CabinCamFeed:
                 self._stop.set()
             self._stop = None
             self._frame = None
+            self._seq += 1
             self._stamps.clear()
 
     def _grab(self, remote: Callable[[], bytes | None] | None) -> bytes | None:
@@ -145,6 +156,7 @@ class CabinCamFeed:
                     if stop.is_set():
                         return
                     self._frame = jpg
+                    self._seq += 1
                     if jpg is not None:
                         self._stamps.append(time.monotonic())
                     else:
@@ -275,6 +287,10 @@ class CabinCamBridge(QObject):
     def toggle(self) -> None:
         self.setOpen(not self._open)
 
+    @Slot(result=int)
+    def frameId(self) -> int:
+        return self._feed.seq()
+
     @Slot(result="QVariantMap")
     def previewStats(self) -> dict:
         fps, age_ms = self._feed.stats()
@@ -321,18 +337,29 @@ class CabinCamBridge(QObject):
                 text = CAMERA_OFF_TEXT
             else:
                 t0 = time.monotonic()
-                structured = getattr(vlm, "ask_structured", None)
-                if structured is not None:
-                    reply = await structured(frame, qid, free_text=free_text)
-                    text = str(reply.get("summary") or "") or ANSWER_FAILED_TEXT
-                    objects = list(reply.get("objects") or [])
-                else:
-                    text = await vlm.ask(frame, qid, free_text=free_text) or ANSWER_FAILED_TEXT
+                text, objects = await self._ask_best(vlm, frame, qid, free_text)
                 latency_ms = max(1, round((time.monotonic() - t0) * 1000))
         except Exception:
             log.exception("scene question failed")
             text, objects, latency_ms = ANSWER_FAILED_TEXT, [], 0
         self._resolved.emit(label, json.dumps({"text": text, "objects": objects, "latency_ms": latency_ms}))
+
+    async def _ask_best(self, vlm: Any, frame: Any, qid: str, free_text: str | None) -> tuple[str, list[dict]]:
+        """Structured answer when the backend supports it; otherwise (or when it fails) the plain text answer."""
+        global _structured_unsupported
+        structured = getattr(vlm, "ask_structured", None)
+        if structured is not None and not _structured_unsupported:
+            try:
+                reply = await structured(frame, qid, free_text=free_text)
+                summary = str(reply.get("summary") or "")
+                if summary:
+                    return summary, list(reply.get("objects") or [])
+            except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in _SCHEMA_REJECTED:
+                    _structured_unsupported = True
+                log.info("structured scene answer unavailable, using plain text (%s)", type(exc).__name__)
+        return (await vlm.ask(frame, qid, free_text=free_text)) or ANSWER_FAILED_TEXT, []
 
     @Slot(str, str)
     def _on_resolved(self, label: str, payload: str) -> None:

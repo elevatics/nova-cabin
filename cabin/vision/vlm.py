@@ -498,6 +498,8 @@ def finish_structured(qid: str, raw: str, redactor: Redactor, bus, *, redact: bo
     summary = sanitize_answer(summary, redactor, redact=redact, limit=STRUCTURED_SUMMARY_CHARS)
     for obj in objects:
         obj["label"] = sanitize_answer(obj["label"], redactor, redact=redact) or "object"
+    if not summary and objects:
+        summary = "Seen: " + ", ".join(dict.fromkeys(o["label"] for o in objects))
     if bus is not None:
         bus.publish("vlm.answer", {"question_id": qid, "label": summary})
     return {"summary": summary, "objects": objects}

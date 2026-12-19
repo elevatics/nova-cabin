@@ -100,7 +100,10 @@ Item {
                         running: root.visible && cabinCam.open && !root.cameraOff
                         repeat: true
                         triggeredOnStart: true
-                        onTriggered: { root.frameSeq += 1; preview.source = "image://cabincam/" + root.frameSeq }
+                        onTriggered: {
+                            var id = cabinCam.frameId()
+                            if (id !== root.frameSeq) { root.frameSeq = id; preview.source = "image://cabincam/" + id }
+                        }
                     }
                     Timer {
                         objectName: "statsTimer"
