@@ -13,6 +13,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import sys
@@ -69,6 +70,14 @@ def _f455_sdk_problem() -> str:
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8770
+_USER_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_ENROLL_TIMEOUT_DEFAULT_S = 30.0
+
+
+def _valid_user_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _USER_ID_RE.fullmatch(value) else None
+
+
 _FORBIDDEN_BIOMETRIC_KEYS = frozenset({"template", "templates", "descriptor", "embeddings", "faceprint", "raw_biometric"})
 
 
@@ -182,6 +191,7 @@ class LocalPeripheralProvider:
         v4l2_ctrl_fn: Callable[[str, int, int], bool] | None = None,
         preview_hub: Any = None,
         f455_sdk_probe: Callable[[], str] | None = None,
+        f455_client_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.gps_device = gps_device
         self.camera_index = camera_index
@@ -197,6 +207,10 @@ class LocalPeripheralProvider:
         self._v4l2_ctrl = v4l2_ctrl_fn or _v4l2_set_ctrl
         self._preview_hub = preview_hub
         self._f455_sdk_probe = f455_sdk_probe or _f455_sdk_problem
+        self._f455_client_factory = f455_client_factory
+        self._f455_client: Any = None
+        self._f455_lock = threading.Lock()
+        self._f455_wait_s = 2.0
         self._cap_format: dict[str, Any] | None = None
 
         self._stop = threading.Event()
@@ -552,16 +566,39 @@ class LocalPeripheralProvider:
             self._faceid_last_ms = round((time.monotonic() - t0) * 1000.0, 1)
             self._faceid_calls += 1
 
-    def _faceid_authenticate(self, timeout_s: float) -> dict[str, Any]:
+    def _f455_ready(self) -> bool:
+        """True when the F455 is plugged in and its SDK loads."""
         hits = self._f455_devices()
         problem = self._f455_sdk_probe() if hits else ""
         if problem:
-            log.warning("F455 scan refused, SDK can't load: %s", problem)
-        elif hits:
-            try:
+            log.warning("F455 request refused, SDK can't load: %s", problem)
+        return bool(hits) and not problem
+
+    def _f455(self) -> Any:
+        """The one F455 client of this process; it fills the DriveOS preview hub during scans."""
+        if self._f455_client is None:
+            factory = self._f455_client_factory
+            if factory is None:
                 from driveos.biometrics.f455 import F455Client
 
-                res = F455Client().authenticate(timeout_s)
+                factory = F455Client
+            self._f455_client = factory()
+        return self._f455_client
+
+    def _faceid_authenticate(self, timeout_s: float) -> dict[str, Any]:
+        if self._f455_ready():
+            if not self._f455_lock.acquire(blocking=False):
+                return {
+                    "authenticated": False,
+                    "driver_id": None,
+                    "confidence": 0.0,
+                    "spoof_detected": False,
+                    "available": False,
+                    "status": "Busy",
+                    "reason": "busy",
+                }
+            try:
+                res = self._f455().authenticate(timeout_s)
                 matched = bool(getattr(res, "matched", False))
                 spoof = bool(getattr(res, "spoof_detected", False))
                 avail = bool(getattr(res, "available", True))
@@ -579,6 +616,8 @@ class LocalPeripheralProvider:
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("F455 SDK authenticate failed: %s", exc)
+            finally:
+                self._f455_lock.release()
         return {
             "authenticated": False,
             "driver_id": None,
@@ -588,6 +627,60 @@ class LocalPeripheralProvider:
             "status": "Unavailable",
             "reason": "f455_unavailable",
         }
+
+    def faceid_users(self) -> dict[str, Any]:
+        if self._f455_ready() and self._f455_lock.acquire(timeout=self._f455_wait_s):
+            try:
+                return {"users": [str(u) for u in self._f455().list_users()], "available": True}
+            except Exception as exc:  # noqa: BLE001
+                log.warning("F455 list users failed: %s", exc)
+            finally:
+                self._f455_lock.release()
+        return {"users": [], "available": False}
+
+    def faceid_remove(self, user_id: str) -> dict[str, Any]:
+        if self._f455_ready() and self._f455_lock.acquire(timeout=self._f455_wait_s):
+            try:
+                return {"removed": bool(self._f455().remove_user(user_id))}
+            except ValueError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("F455 remove user failed: %s", exc)
+            finally:
+                self._f455_lock.release()
+        return {"removed": False}
+
+    def faceid_enroll(self, user_id: str, timeout_s: float = _ENROLL_TIMEOUT_DEFAULT_S) -> dict[str, Any]:
+        unavailable = {
+            "matched": False,
+            "user_id": None,
+            "spoof_detected": False,
+            "status": "Unavailable",
+            "available": False,
+            "latency_ms": 0.0,
+        }
+        if not self._f455_ready():
+            return unavailable
+        if not self._f455_lock.acquire(blocking=False):
+            return {**unavailable, "status": "Busy"}
+        try:
+            return _sanitize_faceid(self._f455().enroll(user_id, timeout_s).public())
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("F455 enroll failed: %s", exc)
+            return unavailable
+        finally:
+            self._f455_lock.release()
+
+    def faceid_cancel(self) -> dict[str, Any]:
+        client = self._f455_client
+        if client is not None:
+            try:
+                client.cancel()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("F455 cancel failed: %s", exc)
+        return {"ok": True}
 
     def camera_start(self) -> dict[str, Any]:
         with self._cam_lock:
@@ -750,6 +843,51 @@ def create_app(
             pass
         res = _sanitize_faceid(await asyncio.to_thread(provider.faceid_authenticate, timeout_s))
         return JSONResponse(res)
+
+    @app.get("/api/faceid/users")
+    async def faceid_users(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        return JSONResponse(await asyncio.to_thread(provider.faceid_users))
+
+    async def _user_id_body(request: Request) -> tuple[str, dict[str, Any]]:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        body = body if isinstance(body, dict) else {}
+        user_id = _valid_user_id(body.get("user_id"))
+        if user_id is None:
+            raise HTTPException(status_code=400, detail="user_id must be 1-64 characters of A-Z a-z 0-9 _ . -")
+        return user_id, body
+
+    @app.post("/api/faceid/enroll")
+    async def faceid_enroll(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        user_id, body = await _user_id_body(request)
+        try:
+            timeout_s = max(1.0, min(120.0, float(body.get("timeout_s", _ENROLL_TIMEOUT_DEFAULT_S))))
+        except (TypeError, ValueError):
+            timeout_s = _ENROLL_TIMEOUT_DEFAULT_S
+        try:
+            res = await asyncio.to_thread(provider.faceid_enroll, user_id, timeout_s)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(_sanitize_faceid(res))
+
+    @app.post("/api/faceid/remove")
+    async def faceid_remove(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        user_id, _ = await _user_id_body(request)
+        try:
+            res = await asyncio.to_thread(provider.faceid_remove, user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(res)
+
+    @app.post("/api/faceid/cancel")
+    async def faceid_cancel(request: Request):
+        check_token(auth.bearer(request.headers.get("authorization")))
+        return JSONResponse(await asyncio.to_thread(provider.faceid_cancel))
 
     @app.get("/api/faceid/preview")
     async def faceid_preview(request: Request):

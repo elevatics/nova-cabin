@@ -178,6 +178,28 @@ class PeripheralClient:
         )
         return resp.json()
 
+    async def faceid_users(self) -> dict[str, Any]:
+        return (await self._request("GET", "/api/faceid/users", headers=self.auth_headers(), timeout=5.0)).json()
+
+    async def faceid_enroll(self, user_id: str, timeout_s: float = 30.0) -> dict[str, Any]:
+        resp = await self._request(
+            "POST",
+            "/api/faceid/enroll",
+            headers=self.auth_headers(),
+            json={"user_id": user_id, "timeout_s": timeout_s},
+            timeout=max(5.0, timeout_s + 5.0),
+        )
+        return resp.json()
+
+    async def faceid_remove(self, user_id: str) -> dict[str, Any]:
+        resp = await self._request(
+            "POST", "/api/faceid/remove", headers=self.auth_headers(), json={"user_id": user_id}, timeout=5.0
+        )
+        return resp.json()
+
+    async def faceid_cancel(self) -> dict[str, Any]:
+        return (await self._request("POST", "/api/faceid/cancel", headers=self.auth_headers(), timeout=5.0)).json()
+
     async def get_faceid_preview(self) -> bytes | None:
         """The F455 preview square (DriveOS RGB565 frame) while a scan runs, or None between scans."""
         resp = await self._request("GET", "/api/faceid/preview", headers=self.auth_headers(), timeout=1.0)
