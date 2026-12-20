@@ -71,7 +71,7 @@ async def test_face_present_reports_driver_face():
 def test_ui_map_and_prompt_line():
     info = {"state": "driver", "name": "Alex", "since": "18:42", "camera": True, "confirmed_s": 130}
     m = plugin.ui_map(info, 10, True)
-    assert m == {"state": "driver", "name": "Alex", "since": "18:42", "recheck_min": 10, "camera": True, "f455": True}
+    assert m == {"state": "driver", "name": "Alex", "since": "18:42", "recheck_min": 10, "camera": True, "camera_on": True, "f455": True}
     assert plugin.prompt_line(info) == "Cabin: driver Alex present (confirmed 2 min ago)."
     assert plugin.prompt_line({**info, "confirmed_s": 5}) == "Cabin: driver Alex present (confirmed just now)."
     assert plugin.prompt_line({"state": "empty"}) == ""
@@ -596,3 +596,71 @@ async def test_face_present_fetches_frame_off_the_event_loop():
     found, ticks = await _ticks_during(plugin.make_face_present(eng)())
     assert found is True
     assert ticks >= 10          # the loop kept running while the frame was fetched
+
+
+def test_ui_map_reports_camera_power_apart_from_the_tracker():
+    info = {"state": "unknown", "name": "", "since": 0, "camera": False}
+    m = plugin.ui_map(info, 10, True, camera_on=True)
+    assert m["camera"] is False and m["camera_on"] is True
+    assert plugin.ui_map(info, 10, True)["camera_on"] is False
+
+
+@aio
+async def test_camera_without_tracker_publishes_on_and_a_tap_switches_it_off(monkeypatch, tmp_path):
+    from cabin.config import Settings
+    from cabin.events import EventBus
+    from cabin.orchestra import Supervisor
+
+    class FakeCam(Reopenable):
+        def stop(self):
+            super().stop()
+            self.ok = False
+
+    class FakeTools:
+        def extend(self, *_args, **_kwargs):
+            pass
+
+    cam = FakeCam(ok=True)
+    monkeypatch.setattr(plugin, "F455Identity", lambda _eng: SimpleNamespace(available=True))
+    emitted = []
+    bus = EventBus()
+    eng = SimpleNamespace(
+        cfg=Settings.load(tmp_path / "e.env"), events=bus, supervisor=Supervisor(bus), tools=FakeTools(),
+        camera=cam, face_tracker=None, system_extra=[], action_handlers={}, closers=[],
+        emit=lambda k, v: emitted.append((k, v)),
+    )
+    plugin.install(eng)
+    eng.presence._on_change()
+    last = [v for k, v in emitted if k == "presence"][-1]
+    assert last["camera_on"] is True
+
+    await eng.action_handlers["camera_toggle"]({})
+    assert cam.stops == 1
+    last = [v for k, v in emitted if k == "presence"][-1]
+    assert last["camera_on"] is False
+
+    await eng.action_handlers["camera_toggle"]({})
+    assert cam.starts == 1
+    assert [v for k, v in emitted if k == "presence"][-1]["camera_on"] is True
+
+
+@aio
+async def test_tap_on_a_camera_that_is_down_but_not_muted_turns_it_on(monkeypatch, tmp_path):
+    from cabin.config import Settings
+    from cabin.events import EventBus
+    from cabin.orchestra import Supervisor
+
+    class FakeTools:
+        def extend(self, *_args, **_kwargs):
+            pass
+
+    cam = Reopenable(ok=False)
+    monkeypatch.setattr(plugin, "F455Identity", lambda _eng: SimpleNamespace(available=True))
+    bus = EventBus()
+    eng = SimpleNamespace(
+        cfg=Settings.load(tmp_path / "e.env"), events=bus, supervisor=Supervisor(bus), tools=FakeTools(),
+        camera=cam, face_tracker=None, system_extra=[], action_handlers={}, closers=[], emit=lambda k, v: None,
+    )
+    plugin.install(eng)
+    await eng.action_handlers["camera_toggle"]({})
+    assert cam.starts == 1 and cam.stops == 0

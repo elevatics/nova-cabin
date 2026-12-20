@@ -15,6 +15,7 @@ from .paths import biometrics_config
 log = logging.getLogger("driver.face")
 
 NO_CAMERA = "No face camera on this device."
+OTHER_PROFILE_ERROR = "This face belongs to another DriveOS profile."
 STAGE_TEXT = {
     "capturing": "Look at the camera and keep still.",
     "deleting": "Deleting the face profile…",
@@ -147,7 +148,7 @@ class FaceEnroll:
         if self.degraded and stage not in ("capturing", "link_confirm", "deleting"):
             message = NO_CAMERA
         elif stage == "failed":
-            message = st.get("error") or "Face enrollment failed."
+            message = self._failure_text(st)
         elif stage == "link_confirm":
             message = "This face is already on the camera. Link it to this driver?"
         elif stage in STAGE_TEXT:
@@ -158,6 +159,17 @@ class FaceEnroll:
                 "busy": stage in ("capturing", "deleting"), "link": stage == "link_confirm",
                 "name": st.get("name", ""), "selected": self.selected, "profiles": list(self.profiles),
                 "max": self.max_profiles, "full": len(self.profiles) >= self.max_profiles}
+
+    def _failure_text(self, st: dict) -> str:
+        """The service's failure message, with a face owned by another profile named after that profile."""
+        error = st.get("error") or "Face enrollment failed."
+        if error != OTHER_PROFILE_ERROR:
+            return error
+        owners = [p for p in self.profiles if p.get("id") != st.get("profile_id")]
+        names = [str(p.get("name") or "").strip() for p in owners]
+        if len(owners) == 1 and names[0]:
+            return f"This face is already enrolled as {names[0]}. Use Re-enroll on {names[0]}'s profile instead."
+        return "This face is already enrolled on another profile here. Re-enroll that profile instead."
 
     def _emit(self) -> None:
         st = self.state()

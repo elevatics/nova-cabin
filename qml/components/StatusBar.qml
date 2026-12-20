@@ -29,17 +29,21 @@ Item {
         var state = String(p.state || "")
         return state !== "" || p.camera === true || p.camera === false
     }
+    readonly property bool cameraOff: {
+        var p = root.presence || {}
+        return p.camera_on === undefined ? p.camera === false : p.camera_on === false
+    }
     readonly property color presenceColor: {
         var p = root.presence || {}
         if (p.state === "spoof")
             return Theme.alert
-        if (p.camera === false)
+        if (root.cameraOff)
             return Theme.textFaint
         return Theme.action
     }
     readonly property real presenceOpacity: {
         var p = root.presence || {}
-        return (p.state !== "spoof" && p.camera === false) ? 0.45 : 1.0
+        return (p.state !== "spoof" && root.cameraOff) ? 0.45 : 1.0
     }
     readonly property bool hasNotice: noticeCode !== ""
     onHasNoticeChanged: noticeOpen = hasNotice
@@ -84,7 +88,7 @@ Item {
                     opacity: root.presenceOpacity
                 }
                 Rectangle {
-                    visible: root.presence && root.presence.camera === false && root.presence.state !== "spoof"
+                    visible: root.cameraOff && root.presence.state !== "spoof"
                     width: 26
                     height: 2
                     radius: 1

@@ -346,3 +346,24 @@ def test_face_duplicate_goes_to_link_confirm_then_links(tmp_path):
     run(go())
     st = face.state()
     assert st["stage"] == "done" and st["profiles"][0]["linked"] is True
+
+
+def test_face_owned_by_another_profile_names_that_profile(tmp_path):
+    client = FakeF455(results=[F455Result(matched=True, user_id="u_nsk", status="Success"),
+                               F455Result(matched=False, status="DuplicateFaceprints")])
+    face, _c = make_face(tmp_path, client)
+
+    async def go():
+        await face.start("NSK", "new")
+        await settle(face)
+        await face.refresh()
+        face.dismiss()
+        nsk = FaceUserMap(tmp_path).get(face.state()["profiles"][0]["id"])
+        client.auth = F455Result(matched=True, user_id=nsk, status="Success")
+        await face.start("Senthil", "new")
+        await settle(face)
+
+    run(go())
+    st = face.state()
+    assert st["stage"] == "failed"
+    assert "enrolled as NSK" in st["message"] and "DriveOS" not in st["message"]

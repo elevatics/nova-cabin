@@ -195,6 +195,20 @@ def test_presence_chip_colours():
     assert _chip_texts(chip) == []
 
 
+def test_presence_chip_follows_camera_power_not_the_tracker():
+    rig = Rig("StatusBar.qml")
+    rig.obj.setProperty("presence", {"state": "unknown", "camera": False, "camera_on": True})
+    rig.pump()
+    icon = rig.find("presenceCamIcon")
+    assert icon.property("opacity") == 1.0
+    assert rig.obj.property("cameraOff") is False
+
+    rig.obj.setProperty("presence", {"state": "unknown", "camera": False, "camera_on": False})
+    rig.pump()
+    assert rig.obj.property("cameraOff") is True
+    assert rig.find("presenceCamIcon").property("opacity") < 0.6
+
+
 def test_camera_pill_sends_camera_toggle():
     rig = Rig("StatusBar.qml")
     rig.obj.setProperty("presence", {"state": "driver", "camera": True})

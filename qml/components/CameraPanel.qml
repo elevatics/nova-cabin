@@ -12,7 +12,8 @@ Item {
         var p = root.presence
         return ((p.state === "driver" || p.state === "someone") && p.name) ? String(p.name) : ""
     }
-    readonly property bool cameraOff: root.presence.camera === false
+    readonly property bool cameraOff: root.presence.camera_on === undefined ? root.presence.camera === false
+                                                                          : root.presence.camera_on === false
     readonly property real leftShare: 0.68
     readonly property int gap: 28
     property int frameSeq: 0

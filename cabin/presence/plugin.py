@@ -125,9 +125,17 @@ def profiles_by_face(engine):
     return build
 
 
-def ui_map(info: dict, recheck_min: int, f455: bool) -> dict:
+def ui_map(info: dict, recheck_min: int, f455: bool, camera_on: bool | None = None) -> dict:
+    """``camera`` is the face-tracked view presence relies on; ``camera_on`` is whether the camera itself runs."""
+    on = bool(info["camera"]) if camera_on is None else bool(camera_on)
     return {"state": info["state"], "name": info["name"], "since": info["since"], "recheck_min": recheck_min,
-            "camera": bool(info["camera"]), "f455": f455}
+            "camera": bool(info["camera"]), "camera_on": on, "f455": f455}
+
+
+def camera_powered(engine, muted: bool) -> bool:
+    """The cabin camera is up and not switched off by the user, whether or not a face tracker reads it."""
+    camera = getattr(engine, "camera", None)
+    return not muted and camera is not None and bool(getattr(camera, "ok", False))
 
 
 def prompt_line(info: dict) -> str:
@@ -188,20 +196,32 @@ def install(engine) -> None:
     def f455() -> bool:
         return identity.available is not False
 
+    def powered() -> bool:
+        return camera_powered(engine, holder.get("camera_muted", False))
+
     def publish() -> None:
         mon = holder["monitor"]
         info = mon.info()
-        engine.emit("presence", ui_map(info, mon.recheck_min, f455()))
+        holder["camera_on"] = powered()
+        engine.emit("presence", ui_map(info, mon.recheck_min, f455(), holder["camera_on"]))
         extra = engine.system_extra
         extra[:] = [t for t in extra if not t.startswith(LINE_PREFIX)]
         line = prompt_line(info)
         if line:
             extra.append(line)
 
-    face_present = make_face_present(
+    tracked = make_face_present(
         engine, closed=lambda: holder.get("closed", False), muted=lambda: holder.get("camera_muted", False))
+
+    async def face_present():
+        present = await tracked()
+        if "monitor" in holder and holder.get("camera_on") is not None and powered() != holder["camera_on"]:
+            publish()                                    # the camera came up or dropped without a tracker change
+        return present
+
+    face_present.stats = getattr(tracked, "stats", None)
     monitor = PresenceMonitor(events, face_present, identity, profiles_by_face(engine),
-                              recheck_min=minutes, on_change=publish, stats=getattr(face_present, "stats", None))
+                              recheck_min=minutes, on_change=publish, stats=face_present.stats)
     holder["monitor"] = monitor
     engine.presence = monitor
 
@@ -225,7 +245,7 @@ def install(engine) -> None:
     async def toggle_camera(payload: dict) -> None:
         async with toggle_lock:
             p = payload or {}
-            want_on = bool(p["enabled"]) if "enabled" in p else bool(holder.get("camera_muted", False))
+            want_on = bool(p["enabled"]) if "enabled" in p else not powered()
             camera = getattr(engine, "camera", None)
             if not want_on:
                 holder["camera_muted"] = True
@@ -257,7 +277,7 @@ def install(engine) -> None:
     async def cabin_presence_get(**_args):
         info = monitor.info()
         return {"state": info["state"], "name": info["name"], "since": info["since"],
-                "camera": info["camera"], "f455": f455()}, None, None
+                "camera": info["camera"], "camera_on": powered(), "f455": f455()}, None, None
 
     async def close() -> None:
         holder["closed"] = True
