@@ -39,14 +39,14 @@ class Exa:
             body["category"] = "news"
         if exclude:
             body["excludeDomains"] = list(exclude)
-        r = await self._post(self.name, f"{BASE}/search", json=body, timeout=15, headers=self._h())
+        r = await self._post(self.name, f"{BASE}/search", json=body, timeout=10, headers=self._h())
         self.ledger.charge(EXA_SEARCH, EXA_SEARCH_CREDITS, "exa search")
         return clean_hits([Hit(s(x.get("url")), s(x.get("title")), s(x.get("text"))[:CONTENT_CAP],
                                s(x.get("publishedDate")), self.name) for x in rows(r.json())], exclude)
 
     async def extract(self, urls, query, failed: list) -> list[Page]:
         r = await self._post(self.name, f"{BASE}/contents", json={"urls": urls, "text": {"maxCharacters": 10000}},
-                             timeout=15, headers=self._h())
+                             timeout=10, headers=self._h())
         pages = [Page(s(x.get("url")), s(x.get("text"))[:PAGE_CAP], self.name)
                  for x in rows(r.json()) if s(x.get("url")) and s(x.get("text"))]
         self.ledger.charge(EXA_CONTENTS_PAGE * len(urls), EXA_CONTENTS_PAGE_CREDITS * len(urls), "exa contents")
@@ -55,7 +55,7 @@ class Exa:
         return pages
 
     async def delegate(self, question, schema, deadline) -> dict:
-        r = await self._post(self.name, f"{BASE}/agent/runs", timeout=15, headers=self._h(), deadline=deadline,
+        r = await self._post(self.name, f"{BASE}/agent/runs", timeout=10, headers=self._h(), deadline=deadline,
                              json={"query": question, "outputSchema": schema, "effort": "low"})
         body = r.json()
         rid = body.get("id") if isinstance(body, dict) else None
@@ -63,7 +63,7 @@ class Exa:
             raise ProviderError(self.name, 0)
         self.ledger.charge(EXA_AGENT_LOW, EXA_AGENT_CREDITS, "exa agent")
         while True:
-            g = await self._post(self.name, f"{BASE}/agent/runs/{rid}", method="GET", timeout=15,
+            g = await self._post(self.name, f"{BASE}/agent/runs/{rid}", method="GET", timeout=10,
                                  headers=self._h(), deadline=deadline)
             d = g.json() if isinstance(g.json(), dict) else {}
             st = d.get("status")

@@ -29,6 +29,10 @@ _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
         r"\b(mail|email|gmail|inbox|message|calendar|schedule|meeting|event|agenda|drive|doc|docs|document|file|folder|task|tasks|todo|workspace|brief|contact|contacts|people|draft|cc|bcc|reply|compose)\b",
         re.IGNORECASE,
     ),
+    "workspace_write": re.compile(
+        r"\b(create|schedule|book|set up|add|remind|reminder|reminders|meet|meeting|invite|send|reply|respond|cancel|delete|reschedule|move|complete|mark|task|todo|email|mail|draft)\b",
+        re.IGNORECASE,
+    ),
     "commerce": re.compile(
         r"\b(order|buy|food|coffee|menu|cart|checkout|pay|card|wallet|purchase|shop|store|restaurant|delivery)\b",
         re.IGNORECASE,
@@ -160,6 +164,8 @@ class AutoToolsetCoordinator:
             if rx.search(text):
                 matched.add(domain)
                 hits += 1
+        if "workspace_read" in matched:
+            matched.add("workspace_write")           # "put it on my calendar" reads, then writes
 
         # Include live state-active domains regardless of exact wording (follow-up turns).
         state_flags: list[str] = []

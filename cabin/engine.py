@@ -217,7 +217,7 @@ class Engine:
     # ── lifecycle ────────────────────────────────────────────────
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
-        self.http = httpx.AsyncClient(timeout=self.cfg.num("HTTP_TIMEOUT_S", 20), follow_redirects=True,
+        self.http = httpx.AsyncClient(timeout=min(10.0, self.cfg.num("HTTP_TIMEOUT_S", 10)), follow_redirects=True,
                                       limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
         if self.sim:
             from . import sim

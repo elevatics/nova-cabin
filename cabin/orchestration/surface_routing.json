@@ -4,57 +4,122 @@
     "core": {
       "surface": "foreground_direct",
       "tools": [
-        "get_current_location", "get_datetime", "web_search", "get_weather",
-        "memory_remember", "memory_recall", "memory_forget",
-        "knowledge_search", "cabin_snapshot_remember"
+        "get_current_location",
+        "get_datetime",
+        "web_search",
+        "get_weather",
+        "memory_remember",
+        "memory_recall",
+        "memory_forget",
+        "knowledge_search",
+        "cabin_snapshot_remember",
+        "cabin_scene_ask",
+        "cabin_presence_get"
       ]
     },
     "vehicle": {
       "surface": "foreground_direct",
       "tools": [
-        "set_climate", "vehicle_status", "agent_vehicle",
-        "vss_get_signals", "vss_diagnostics", "vss_set_hvac",
-        "vss_set_aperture", "vss_set_lights", "vss_set_media", "knowledge_search"
+        "set_climate",
+        "vehicle_status",
+        "agent_vehicle",
+        "vss_get_signals",
+        "vss_diagnostics",
+        "vss_set_hvac",
+        "vss_set_aperture",
+        "vss_set_lights",
+        "vss_set_media",
+        "knowledge_search"
       ]
     },
     "navigation": {
       "surface": "foreground_direct",
       "tools": [
-        "plan_trip", "find_places", "navigate_to", "agent_nav",
-        "nav_start", "nav_route_query", "nav_stop", "nav_add_waypoint",
-        "nav_remove_waypoint", "nav_change_destination", "nav_optimize_stops",
-        "nav_set_strategy", "nav_to_favorite", "nav_set_favorite",
-        "nav_set_view", "nav_set_voice", "mapbox_ground_location", "nav_corridor_search"
+        "plan_trip",
+        "find_places",
+        "navigate_to",
+        "agent_nav",
+        "nav_set_view",
+        "mapbox_ground_location",
+        "nav_corridor_search",
+        "nav_add_stop"
       ]
     },
     "workspace_read": {
       "surface": "foreground_direct",
       "tools": [
-        "workspace_connectors_status", "gmail_inbox_read", "calendar_agenda_read",
-        "drive_files_read", "tasks_list_read", "contacts_read", "gmail_draft_create"
+        "workspace_connectors_status",
+        "gmail_inbox_read",
+        "calendar_agenda_read",
+        "drive_files_read",
+        "tasks_list_read",
+        "contacts_read"
       ]
     },
     "commerce": {
       "surface": "foreground_direct",
       "tools": [
-        "shop_find_places", "shop_open_place", "shop_view_cart",
-        "shop_add_to_cart", "shop_set_qty", "shop_remove",
-        "shop_clear_cart", "shop_request_checkout", "agent_sales",
-        "pay_list_cards", "sales_purchase_history"
+        "shop_find_places",
+        "shop_open_place",
+        "shop_view_cart",
+        "shop_add_to_cart",
+        "shop_set_qty",
+        "shop_remove",
+        "shop_clear_cart",
+        "shop_request_checkout",
+        "agent_sales",
+        "pay_list_cards",
+        "sales_purchase_history"
       ]
     },
     "gateway_contract": {
       "surface": "foreground_direct",
       "tools": [
-        "agent_deep", "agent_research", "agent_workspace",
-        "agent_task_status", "agent_task_update", "agent_task_cancel",
-        "respond_permission", "research_steer", "research_cancel", "research_open_brief"
+        "agent_deep",
+        "agent_research",
+        "agent_task_status",
+        "agent_task_update",
+        "agent_task_cancel",
+        "respond_permission",
+        "research_steer",
+        "research_cancel",
+        "research_open_brief"
+      ]
+    },
+    "workspace_write": {
+      "surface": "foreground_direct",
+      "tools": [
+        "calendar_event_create",
+        "calendar_event_update",
+        "calendar_event_delete",
+        "tasks_create",
+        "tasks_complete",
+        "gmail_send",
+        "gmail_reply",
+        "gmail_draft_create",
+        "contacts_read"
       ]
     }
   },
   "a2a_backends": {
-    "nav-controller": ["navigation", "geospatial", "mapbox", "traffic"],
-    "google-workspace": ["gmail", "calendar", "drive", "tasks", "docs"],
-    "deep-coordinator": ["research", "multi-step", "cross-domain", "brief"]
+    "nav-controller": [
+      "navigation",
+      "geospatial",
+      "mapbox",
+      "traffic"
+    ],
+    "google-workspace": [
+      "gmail",
+      "calendar",
+      "drive",
+      "tasks",
+      "docs"
+    ],
+    "deep-coordinator": [
+      "research",
+      "multi-step",
+      "cross-domain",
+      "brief"
+    ]
   }
 }

@@ -75,7 +75,7 @@ class Search:
             body["startPublishedDate"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)).strftime("%Y-%m-%dT00:00:00.000Z")
         r = await self.http.post(
             "https://api.exa.ai/search", headers={"x-api-key": self.cfg.get("EXA_API_KEY")},
-            json=body, timeout=12)
+            json=body, timeout=10)
         r.raise_for_status()
         res = r.json().get("results", [])
         img = next((x["image"] for x in res if x.get("image")), "")

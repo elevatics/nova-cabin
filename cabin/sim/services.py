@@ -75,7 +75,7 @@ class SimSearch(Search):
     def label(self) -> str:
         return "Simulated web"
 
-    async def run(self, query: str, n: int = 5) -> dict:
+    async def run(self, query: str, n: int = 5, news: bool = False) -> dict:
         await asyncio.sleep(_latency(0.4, 0.9))
         r = self.world.web(query)
         r["results"] = r["results"][:n]

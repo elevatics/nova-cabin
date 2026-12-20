@@ -63,3 +63,19 @@ def test_router_messages_match_ollama_prompt():
     assert msgs[1]["content"] == (
         'utterance: u\ncockpit_state: idle\navailable_domains: a, b\nReply as JSON with a "domains" string or list.'
     )
+
+
+def test_calendar_request_exposes_write_tools_and_no_phantom_names():
+    import json
+
+    from cabin.orchestration.toolset_router import AutoToolsetCoordinator, load_surface_routing
+
+    routing = load_surface_routing()
+    listed = {t for d in routing["domains"].values() for t in d["tools"]}
+    assert not listed & {"nav_start", "nav_stop", "nav_route_query", "agent_workspace", "nav_set_voice"}
+    assert {"calendar_event_create", "gmail_send", "tasks_create"} <= set(routing["domains"]["workspace_write"]["tools"])
+    names = ["calendar_event_create", "get_weather", "set_climate"]
+    schemas = [{"type": "function", "function": {"name": n, "parameters": {}}} for n in names]
+    picked = AutoToolsetCoordinator().select_schemas(schemas, "book a meeting with John Doe tomorrow at 10")
+    assert "calendar_event_create" in {s["function"]["name"] for s in picked}
+    assert json.dumps(routing)

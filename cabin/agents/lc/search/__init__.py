@@ -58,7 +58,7 @@ class SearchClient:
             raise ProviderError("delegate", 0)
         await asyncio.sleep(min(self.poll_interval, left))
 
-    async def _post(self, provider, url, *, method="POST", timeout=15, deadline=None, **kw):
+    async def _post(self, provider, url, *, method="POST", timeout=10, deadline=None, **kw):
         def budget():
             if deadline is None:
                 return timeout

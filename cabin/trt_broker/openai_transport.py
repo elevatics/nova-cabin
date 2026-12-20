@@ -32,6 +32,7 @@ HTTP_STATUS = {
 
 
 PREEMPT_RETRIES = 3
+PREEMPT_BACKOFF_S = 0.15
 
 
 def _timeouts(request: httpx.Request) -> tuple[float | None, float | None]:
@@ -202,6 +203,7 @@ class TrtAsyncTransport(httpx.AsyncBaseTransport):
             except TrtError as e:
                 if e.code != "preempted" or attempt == PREEMPT_RETRIES:
                     raise
+                await asyncio.sleep(PREEMPT_BACKOFF_S)
             finally:
                 await gen.aclose()
         raise AssertionError("unreachable")
@@ -289,6 +291,7 @@ class TrtTransport(httpx.BaseTransport):
                 except TrtError as e:
                     if e.code != "preempted" or attempt == PREEMPT_RETRIES:
                         raise
+                    time.sleep(PREEMPT_BACKOFF_S)
             return httpx.Response(200, json=assemble_completion(chunks, str(body.get("model", ""))))
         except TrtError as e:
             return _error_response(e)

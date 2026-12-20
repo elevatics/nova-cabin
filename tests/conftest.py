@@ -2,6 +2,9 @@ import os
 import tempfile
 
 os.environ["NOVA_AUDIO_MUTE"] = "1"
+# A developer .env must not change VAD behaviour under test.
+for _k, _v in (("VAD_ENGINE", "energy"), ("VAD_ENHANCE", "off"), ("DRIVER_GATE", "off"), ("AEC", "off")):
+    os.environ[_k] = _v
 # Tests never touch the real wallet, ledger, memory or last-fix files.
 os.environ["NOVA_CABIN_DATA"] = tempfile.mkdtemp(prefix="nova-cabin-tests-")
 

@@ -1,17 +1,21 @@
 """Foreground (Layer 1) Google Workspace read tools & A2A query adapter."""
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
+import re
 from typing import Any
 
 from ..guard.firewall import FLAG_AT, scan_local, wrap_untrusted
 from ..orchestration.context import resolve_active_pid
 from .account import GoogleError
 from .contacts import ContactsError
-from .mcp_http import InputRequired, McpError
-from .workspace import Declined, Unresolved, Workspace, resolve_recipients
+from .mcp_http import InputRequired, InsufficientScopeError, McpError
+from .workspace import (
+    Declined, Unresolved, Workspace, clean_name, gated_call, mailbox, payload, resolve_recipients,
+)
 
 log = logging.getLogger("google.fg")
 
@@ -511,6 +515,290 @@ SCHEMAS: list[dict] = [
 ]
 
 
+# ---- Workspace writes: each one asks the driver to confirm out loud (T2) before Google is called ----
+
+WRITE_TOOLS = ("calendar_event_create", "calendar_event_update", "calendar_event_delete",
+               "tasks_create", "tasks_complete", "gmail_send", "gmail_reply")
+_WRITE_SERVICE = {"calendar": "calendar", "tasks": "tasks", "gmail": "gmail"}
+_PARK_TTL_S = 900.0
+_parked: dict[str, asyncio.Task] = {}
+
+
+def resolve_when(value: str, now: dt.datetime) -> dt.datetime | None:
+    """ISO 8601, or "today"/"tomorrow" with a clock time such as "10am" or "17:30"."""
+    text = str(value or "").strip()
+    try:
+        return dt.datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    m = re.search(r"(today|tomorrow)?\D*?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text.lower())
+    if not m or not (m.group(1) or m.group(4) or m.group(3)):
+        return None
+    hour, minute, ap = int(m.group(2)), int(m.group(3) or 0), m.group(4)
+    if ap == "pm" and hour < 12:
+        hour += 12
+    if ap == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    day = now.date() + dt.timedelta(days=1 if m.group(1) == "tomorrow" else 0)
+    return dt.datetime.combine(day, dt.time(hour, minute))
+
+
+def _tz_name(engine) -> str:
+    loc = getattr(engine, "locale", None)
+    return getattr(getattr(loc, "tz", None), "key", None) or "Asia/Kolkata"
+
+
+def _now(engine) -> dt.datetime:
+    loc = getattr(engine, "locale", None)
+    return loc.now().replace(tzinfo=None) if loc is not None else dt.datetime.now()
+
+
+async def _find_contacts(mcp, pid: str, names: list) -> tuple[list[str], dict | None]:
+    """Addresses for each attendee. A name with no match, or several, stops the call with the choices to read out."""
+    out: list[str] = []
+    for item in names or []:
+        item = str(item).strip()
+        if not item:
+            continue
+        addr = mailbox(item)
+        if addr:
+            out.append(addr)
+            continue
+        who = clean_name(item) or item
+        found = [a for a in await mcp.contacts.find(pid, who) if mailbox(a)]
+        if not found:
+            return [], {"status": "not_found", "name": who,
+                        "note": f"No contact named {who}. Ask for the email address, or offer to create the event without an invite."}
+        if len(found) > 1:
+            return [], {"status": "ambiguous", "name": who, "candidates": found[:3],
+                        "note": f"{who} matches several contacts. Read the options and ask which one."}
+        out.append(found[0])
+    return out, None
+
+
+def _pick_spec(specs: list[dict], names: tuple[str, ...]) -> dict | None:
+    return _pick_tool(specs, names)
+
+
+async def _write_call(engine, service: str, preferred: tuple[str, ...], candidates: dict[str, Any],
+                      card: dict, *, args_hook=None, park_key: str = "") -> dict:
+    """Confirm out loud, then call the first advertised tool in ``preferred``. A missing connector parks the call."""
+    google, mcp = getattr(engine, "google", None), getattr(engine, "google_mcp", None)
+    gate = getattr(engine, "google_gate", None)
+    if google is None or mcp is None or gate is None:
+        return {"status": "error", "error": "Google Workspace is not initialized."}
+    pid = _active_pid(engine)
+    if not pid or not google.service_enabled(pid, service):
+        return _park(engine, pid, service, preferred, candidates, card, args_hook, park_key)
+    try:
+        specs = await mcp.list_tools(service, pid=pid)
+        spec = _pick_spec(specs, preferred)
+        if spec is None:
+            return {"status": "error", "error": f"{service} does not offer that action.",
+                    "available_tools": [s.get("name") for s in specs if isinstance(s, dict)]}
+        args = _fit_args(spec, candidates)
+        if args_hook:
+            args = args_hook(spec, args)
+        res = await gated_call(mcp, gate, pid, service, str(spec["name"]), args, card,
+                               broker=getattr(getattr(engine, "orchestrator", None), "broker", None))
+    except Declined as exc:
+        return {"status": "cancelled", "reason": str(exc)}
+    except InsufficientScopeError:
+        return _park(engine, pid, service, preferred, candidates, card, args_hook, park_key)
+    except (GoogleError, McpError) as exc:
+        return {"status": "error", "error": str(exc)}
+    out = payload(res)
+    return {"status": "done", "service": service, **({"id": out["id"]} if out.get("id") else {}),
+            **({"url": out.get("htmlLink") or out.get("viewUrl")} if out.get("htmlLink") or out.get("viewUrl") else {})}
+
+
+def _park(engine, pid, service, preferred, candidates, card, args_hook, park_key) -> dict:
+    """Return at once so the turn's other tools keep running; ask to connect in the background and replay on success."""
+    key = f"{pid}:{service}:{park_key or card.get('action')}"
+    if key in _parked and not _parked[key].done():
+        return {"status": "waiting_auth", "service": service, "note": "Already asking the driver to connect it."}
+    broker = getattr(getattr(engine, "orchestrator", None), "broker", None)
+
+    async def _wait() -> None:
+        if broker is None:
+            return
+        ok = await asyncio.wait_for(broker.elicit_connect_app(
+            pid, service, reason=f"Connect Google {service.title()} to do that? Say yes, or scan the code on the home screen."),
+            _PARK_TTL_S)
+        if ok:
+            out = await _write_call(engine, service, preferred, candidates, card, args_hook=args_hook, park_key=park_key)
+            say = getattr(getattr(engine, "google_gate", None), "say", None)
+            if say and out.get("status") == "done":
+                await say(f"Done: {card.get('title') or card.get('action')}.")
+
+    task = asyncio.ensure_future(_wait())
+    _parked[key] = task
+    task.add_done_callback(lambda t, k=key: (_parked.pop(k, None), t.cancelled() or t.exception()))
+    engine_emit = getattr(engine, "emit", None)
+    if engine_emit:
+        engine_emit("ui_card", {"title": f"Connect {service.title()}", "body": "Open Driver -> Apps, or scan the code."})
+    return {"status": "waiting_auth", "service": service,
+            "note": f"{service.title()} is not connected. Tell the driver to connect it from Apps or the code on the home screen; the action finishes once connected."}
+
+
+async def calendar_event_create(engine, a: dict | None = None):
+    a = a or {}
+    summary = str(a.get("summary") or "").strip() or "Meeting"
+    now = _now(engine)
+    start = resolve_when(a.get("start"), now)
+    if start is None:
+        return {"status": "error", "error": "I need a start time like 'tomorrow 10am'."}, None, None
+    end = resolve_when(a.get("end"), now) if a.get("end") else start + dt.timedelta(minutes=int(a.get("duration_min") or 60))
+    if end is None or end <= start:
+        return {"status": "error", "error": "The end time must be after the start."}, None, None
+    mcp, pid = getattr(engine, "google_mcp", None), _active_pid(engine)
+    people: list[str] = []
+    if a.get("attendees") and mcp is not None and pid:
+        try:
+            people, problem = await _find_contacts(mcp, pid, list(a["attendees"]))
+        except (GoogleError, McpError, ContactsError) as exc:
+            return {"status": "error", "error": str(exc)}, None, None
+        if problem:
+            return problem, None, None
+    cand = {"summary": summary, "startTime": start.isoformat(), "endTime": end.isoformat(),
+            "timeZone": _tz_name(engine), "attendees": [{"email": e} for e in people],
+            "addGoogleMeet": bool(a.get("meet")), "createMeetLink": bool(a.get("meet")),
+            "reminderMinutes": a.get("reminder_min"), "reminders": (
+                {"useDefault": False, "overrides": [{"method": "popup", "minutes": int(a["reminder_min"])}]}
+                if a.get("reminder_min") is not None else None)}
+    cand = {k: v for k, v in cand.items() if v not in (None, [], False)}
+    card = {"action": "create_event", "target": f"{start:%a %d %b %H:%M} to {end:%H:%M}", "title": summary,
+            "details": ("With " + ", ".join(people)) if people else "Only you"}
+    return await _write_call(engine, "calendar", ("create_event", "calendar_create_event"), cand, card,
+                             park_key=summary), None, None
+
+
+async def calendar_event_update(engine, a: dict | None = None):
+    a = a or {}
+    now, cand = _now(engine), {"eventId": a.get("event_id"), "summary": a.get("summary"), "timeZone": _tz_name(engine)}
+    for key, name in (("start", "startTime"), ("end", "endTime")):
+        if a.get(key):
+            when = resolve_when(a[key], now)
+            if when is None:
+                return {"status": "error", "error": f"I couldn't read the {key} time."}, None, None
+            cand[name] = when.isoformat()
+    if not cand["eventId"]:
+        return {"status": "error", "error": "I need the event id; look it up with calendar_agenda_read."}, None, None
+    card = {"action": "update_event", "target": str(a.get("summary") or a["event_id"]), "title": "Change event"}
+    return await _write_call(engine, "calendar", ("update_event", "calendar_update_event"),
+                             {k: v for k, v in cand.items() if v}, card, park_key=str(a["event_id"])), None, None
+
+
+async def calendar_event_delete(engine, a: dict | None = None):
+    a = a or {}
+    if not a.get("event_id"):
+        return {"status": "error", "error": "I need the event id; look it up with calendar_agenda_read."}, None, None
+    card = {"action": "delete_event", "target": str(a.get("summary") or a["event_id"]), "title": "Delete event"}
+    return await _write_call(engine, "calendar", ("delete_event", "calendar_delete_event"),
+                             {"eventId": a["event_id"]}, card, park_key=str(a["event_id"])), None, None
+
+
+async def tasks_create(engine, a: dict | None = None):
+    a = a or {}
+    title = str(a.get("title") or "").strip()
+    if not title:
+        return {"status": "error", "error": "What should the task say?"}, None, None
+    cand: dict[str, Any] = {"title": title}
+    when = resolve_when(a.get("due"), _now(engine)) if a.get("due") else None
+    if when is not None:
+        cand.update(scheduledDate=when.date().isoformat(), scheduledTime=when.strftime("%H:%M:%S"),
+                    timeZone=_tz_name(engine))
+    card = {"action": "create_task", "target": "Tasks", "title": title, "details": f"{when:%a %d %b %H:%M}" if when else ""}
+    return await _write_call(engine, "tasks", ("create_task", "tasks_create_task"), cand, card,
+                             park_key=title), None, None
+
+
+async def tasks_complete(engine, a: dict | None = None):
+    a = a or {}
+    if not a.get("task_id"):
+        return {"status": "error", "error": "I need the task id; look it up with tasks_list_read."}, None, None
+    card = {"action": "complete_task", "target": "Tasks", "title": str(a.get("title") or "Complete task")}
+    return await _write_call(engine, "tasks", ("complete_task", "update_task"),
+                             {"taskId": a["task_id"], "status": "completed"}, card,
+                             park_key=str(a["task_id"])), None, None
+
+
+async def _mail(engine, a: dict, *, reply: bool):
+    mcp, pid = getattr(engine, "google_mcp", None), _active_pid(engine)
+    if mcp is None or not pid:
+        return {"status": "error", "error": "Google Workspace is not initialized."}, None, None
+    cand: dict[str, Any] = {"subject": str(a.get("subject") or "").strip(), "body": str(a.get("body") or "")}
+    if a.get("draft_id") and not reply:
+        cand = {"draftId": a["draft_id"], "id": a["draft_id"]}
+        target, title = "saved draft", "Send draft"
+    else:
+        try:
+            to = await resolve_recipients(mcp, pid, a.get("to"), field_name="to") if a.get("to") else []
+            cand["cc"] = await resolve_recipients(mcp, pid, a.get("cc"), field_name="cc")
+            cand["bcc"] = await resolve_recipients(mcp, pid, a.get("bcc"), field_name="bcc")
+        except Unresolved as exc:
+            return {"status": "ambiguous" if "multiple" in str(exc) else "not_found", "error": str(exc)}, None, None
+        except (GoogleError, McpError) as exc:
+            return {"status": "error", "error": str(exc)}, None, None
+        if reply:
+            if not a.get("message_id") and not a.get("thread_id"):
+                return {"status": "error", "error": "I need the message to reply to."}, None, None
+            cand.update(messageId=a.get("message_id"), threadId=a.get("thread_id"),
+                        replyToMessageId=a.get("message_id"))
+        elif not to:
+            return {"status": "error", "error": "I need at least one recipient."}, None, None
+        cand["to"] = to
+        target, title = ", ".join(to) or "the thread", cand["subject"] or "(No subject)"
+    cand = {k: v for k, v in cand.items() if v not in (None, "", [])}
+    card = {"action": "reply_email" if reply else "send_email", "target": target, "title": title,
+            "details": (str(cand.get("body") or "")[:80] + "…") if cand.get("body") else "Will be sent now"}
+    names = ("reply", "reply_to_message", "send_message", "send_email") if reply else (
+        ("send_draft",) if a.get("draft_id") else ("send_message", "send_email", "send_gmail_message"))
+    return await _write_call(engine, "gmail", names, cand, card, park_key=title), None, None
+
+
+async def gmail_send(engine, a: dict | None = None):
+    return await _mail(engine, a or {}, reply=False)
+
+
+async def gmail_reply(engine, a: dict | None = None):
+    return await _mail(engine, a or {}, reply=True)
+
+
+def _fn(name: str, desc: str, props: dict, required: list[str] | None = None) -> dict:
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": props, **({"required": required} if required else {})}}}
+
+
+_S, _I = {"type": "string"}, {"type": "integer"}
+WRITE_SCHEMAS = [
+    _fn("calendar_event_create", "Create a Google Calendar event after the driver says yes out loud. start is ISO 8601 or "
+        "'tomorrow 10am'. Attendees are names or emails; a name matching several contacts returns choices to read out.",
+        {"summary": _S, "start": _S, "duration_min": _I, "end": _S,
+         "attendees": {"type": "array", "items": _S}, "meet": {"type": "boolean"}, "reminder_min": _I},
+        ["summary", "start"]),
+    _fn("calendar_event_update", "Change an event's title or time (get event_id from calendar_agenda_read). Confirmed aloud.",
+        {"event_id": _S, "summary": _S, "start": _S, "end": _S}, ["event_id"]),
+    _fn("calendar_event_delete", "Delete a calendar event (get event_id from calendar_agenda_read). Confirmed aloud.",
+        {"event_id": _S, "summary": _S}, ["event_id"]),
+    _fn("tasks_create", "Create a Google Task or reminder; due is ISO or 'today 5pm'. Confirmed aloud.",
+        {"title": _S, "due": _S}, ["title"]),
+    _fn("tasks_complete", "Mark a Google Task done (task_id from tasks_list_read). Confirmed aloud.",
+        {"task_id": _S, "title": _S}, ["task_id"]),
+    _fn("gmail_send", "Send an email after the driver hears the recipients, subject and gist and says yes. "
+        "Give to/cc/bcc (emails or contact names), subject and body, or a draft_id to send a saved draft.",
+        {"to": {"type": "array", "items": _S}, "cc": {"type": "array", "items": _S},
+         "bcc": {"type": "array", "items": _S}, "subject": _S, "body": _S, "draft_id": _S}),
+    _fn("gmail_reply", "Reply to an email thread after the driver says yes out loud (message_id from gmail_inbox_read).",
+        {"message_id": _S, "thread_id": _S, "body": _S, "to": {"type": "array", "items": _S}}, ["body"]),
+]
+WRITE_CAPTIONS = {"calendar_event_create": "Creating calendar event", "calendar_event_update": "Updating calendar event",
+                  "calendar_event_delete": "Deleting calendar event", "tasks_create": "Creating task",
+                  "tasks_complete": "Completing task", "gmail_send": "Preparing email", "gmail_reply": "Preparing reply"}
+
+
 def install(engine) -> bool:
     """Register all Layer 1 Google Workspace & Contacts tools idempotently onto ``engine.tools``."""
     tools = getattr(engine, "tools", None)
@@ -546,6 +834,7 @@ def install(engine) -> bool:
         "tasks_list_read": _tasks,
         "contacts_read": _contacts,
         "gmail_draft_create": _draft,
+        **{n: (lambda fn: (lambda **kw: fn(engine, kw)))(globals()[n]) for n in WRITE_TOOLS},
     }
 
     if hasattr(tools, "extend"):
@@ -553,9 +842,9 @@ def install(engine) -> bool:
             ((s.get("function") or {}).get("name") if isinstance(s, dict) else None)
             for s in (getattr(tools, "schemas", None) or ())
         }
-        if "contacts_read" in existing and "gmail_draft_create" in existing and "gmail_inbox_read" in existing:
+        if "contacts_read" in existing and "gmail_draft_create" in existing and "gmail_inbox_read" in existing and "gmail_send" in existing:
             return True
-        missing_schemas = [s for s in SCHEMAS if (s.get("function") or {}).get("name") not in existing]
+        missing_schemas = [s for s in [*SCHEMAS, *WRITE_SCHEMAS] if (s.get("function") or {}).get("name") not in existing]
         missing_methods = {k: v for k, v in methods.items() if k not in existing}
         all_captions = {
             "workspace_connectors_status": "Checking Google apps",
@@ -565,6 +854,7 @@ def install(engine) -> bool:
             "tasks_list_read": "Checking Google Tasks",
             "contacts_read": "Checking Google Contacts",
             "gmail_draft_create": "Creating Gmail draft",
+            **WRITE_CAPTIONS,
         }
         tools.extend(
             missing_schemas,
@@ -572,7 +862,7 @@ def install(engine) -> bool:
             {k: v for k, v in all_captions.items() if k in missing_methods},
         )
     elif hasattr(tools, "register"):
-        for schema in SCHEMAS:
+        for schema in [*SCHEMAS, *WRITE_SCHEMAS]:
             fn = schema.get("function") or {}
             name = str(fn.get("name") or "")
             if name in methods:
@@ -583,13 +873,17 @@ def install(engine) -> bool:
     extra = getattr(engine, "system_extra", None)
     hint = ("For Gmail inbox, Calendar agenda, Drive files/Docs, Tasks, or Contacts, call gmail_inbox_read, "
             "calendar_agenda_read, drive_files_read, tasks_list_read, or contacts_read (or workspace_connectors_status). "
-            "For Gmail drafts with To/CC/BCC (email or Contact names), call gmail_draft_create. Never claim you cannot read inbox or contacts.")
+            "For Gmail drafts with To/CC/BCC (email or Contact names), call gmail_draft_create. Never claim you cannot read inbox or contacts. To create, change or delete calendar events, make reminders or tasks, or send or reply to email, call calendar_event_create/update/delete, tasks_create/complete, gmail_send or gmail_reply; each asks the driver to confirm out loud.")
     if isinstance(extra, list) and hint not in extra:
         extra.append(hint)
     return True
 
 
 __all__ = [
+    "WRITE_SCHEMAS",
+    "WRITE_TOOLS",
+    "calendar_event_create",
+    "gmail_send",
     "SCHEMAS",
     "calendar_agenda_read",
     "contacts_read",

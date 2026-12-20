@@ -27,7 +27,7 @@ log = logging.getLogger("google.mcp")
 
 PROTOCOL_VERSION = "2025-11-25"
 CLIENT_CAPABILITIES = {"elicitation": {"form": {}}}
-TIMEOUT_S = 30.0
+TIMEOUT_S = 10.0
 SERVICE_URLS: dict[str, str] = {
     "contacts": "https://people.googleapis.com/mcp/v1",
     "people": "https://people.googleapis.com/mcp/v1",

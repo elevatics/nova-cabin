@@ -45,6 +45,8 @@ TOOL_CLASS: dict[str, str] = {
     "confirm_destination": "T2",
     "research_steer": "T2", "research_cancel": "T2", "workspace_export_research_doc": "T2",
     "gmail_draft_create": "T2",
+    "calendar_event_create": "T2", "calendar_event_update": "T2", "calendar_event_delete": "T2",
+    "tasks_create": "T2", "tasks_complete": "T2", "gmail_send": "T2", "gmail_reply": "T2",
     "agent_task_update": "T2", "agent_task_cancel": "T2", "respond_permission": "T2",
     "agent_workspace": "T2", "agent_nav": "T2", "agent_sales": "T2", "agent_vehicle": "T2", "agent_deep": "T2",
     "memory_remember": "T2", "memory_forget": "T2", "cabin_snapshot_remember": "T2",
