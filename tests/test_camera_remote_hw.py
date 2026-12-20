@@ -187,7 +187,7 @@ def test_plugin_close_flushes_the_queued_stop(monkeypatch) -> None:
             pass
 
     monkeypatch.setattr(vision_plugin, "Camera", lambda cfg=None: cam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: SimpleNamespace(stop=lambda: asyncio.sleep(0)))
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda *a: SimpleNamespace(stop=lambda: asyncio.sleep(0)))
     monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _Vlm())
     eng = SimpleNamespace(cfg=Settings({"VISION": "on"}), messages=[], system_extra=[], intercepts=[],
                           closers=[], llm=None, emit=lambda k, v: None)

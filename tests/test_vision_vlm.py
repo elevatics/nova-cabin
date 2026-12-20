@@ -144,6 +144,9 @@ def test_vlm_tool_is_t0_and_handles_missing_camera(monkeypatch):
     class _Tracker:
         ok = False
 
+        def __init__(self, *_factory):
+            pass
+
         async def stop(self):
             pass
 
@@ -218,7 +221,7 @@ def test_vision_tools_register_when_camera_is_offline_and_retry_on_use(monkeypat
             cams.append(self)
 
     monkeypatch.setattr(vision_plugin, "Camera", _Cam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: _Tracker())
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda *a: _Tracker())
     monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _Vlm())
     eng = _offline_engine(registered)
     vision_plugin.install(eng)
@@ -245,7 +248,7 @@ def test_camera_up_but_no_frame_reports_unavailable(monkeypatch):
             self.up = True
 
     monkeypatch.setattr(vision_plugin, "Camera", _Cam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: _Tracker())
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda *a: _Tracker())
     eng = _offline_engine(registered)
     vision_plugin.install(eng)
     res, _, _ = asyncio.run(registered["cabin_scene_ask"]("rear_occupied"))
@@ -262,6 +265,9 @@ def test_vision_off_registers_nothing(monkeypatch):
 
 class _Tracker:
     ok = False
+
+    def __init__(self, *_factory):
+        pass
 
     async def stop(self):
         pass

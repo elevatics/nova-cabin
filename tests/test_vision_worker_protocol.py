@@ -176,6 +176,9 @@ def test_closer_releases_camera_when_tracker_stop_fails(monkeypatch, mode):
             pass
 
     class Tracker:
+        def __init__(self, *_factory):
+            pass
+
         async def stop(self):
             if mode == "hang":
                 await asyncio.sleep(10)

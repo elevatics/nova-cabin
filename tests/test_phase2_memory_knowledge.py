@@ -205,7 +205,7 @@ def test_cabin_snapshot_remember_hook(monkeypatch, tmp_path: Path):
             pass
 
     monkeypatch.setattr(vision_plugin, "Camera", _FakeCam)
-    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda: SimpleNamespace(stop=lambda: asyncio.sleep(0)))
+    monkeypatch.setattr(vision_plugin, "HailoFaceTracker", lambda *a: SimpleNamespace(stop=lambda: asyncio.sleep(0)))
     monkeypatch.setattr(vision_plugin, "make_vlm", lambda *a, **kw: _FakeVlm())
 
     eng = _make_engine(tmp_path, VISION="on")

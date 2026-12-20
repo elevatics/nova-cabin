@@ -1,4 +1,4 @@
-"""Face tracking on the Hailo device: one worker thread, bounded latency, self-healing."""
+"""Face tracking on one worker thread with bounded latency and self-healing; Hailo or ONNX Runtime detector."""
 from __future__ import annotations
 
 import asyncio
@@ -32,6 +32,26 @@ def driver_face(faces: list[Face], w: int, h: int, roi: tuple[float, float] | No
     x0, x1 = roi if roi is not None else driver_roi()
     inside = [f for f in faces if x0 <= (f.box[0] + f.box[2]) / 2 / max(w, 1) <= x1]
     return max(inside, key=lambda f: (f.box[2] - f.box[0]) * (f.box[3] - f.box[1]), default=None)
+
+
+def _tracker_off() -> object:
+    raise ImportError("face tracker switched off (FACE_TRACKER=off)")
+
+
+def detector_factory(choice: str | None = None) -> Callable[[], object]:
+    """``FACE_TRACKER``: ``hailo``, ``onnx``, ``off``, or ``auto`` (Hailo when HailoRT is installed, else ONNX)."""
+    raw = (choice if choice is not None else os.environ.get("FACE_TRACKER", "auto")).strip().lower() or "auto"
+    if raw == "off":
+        return _tracker_off
+    if raw == "auto":
+        import importlib.util
+
+        raw = "hailo" if importlib.util.find_spec("hailo_platform") is not None else "onnx"
+    if raw == "onnx":
+        from .scrfd_onnx import ScrfdOnnx
+
+        return ScrfdOnnx
+    return Scrfd
 
 
 class HailoFaceTracker:

@@ -34,6 +34,8 @@ dependencies = [
   "trafilatura==2.3.1",
   "langchain-ollama>=1.2.0",
   "ollama>=0.6.5",
+  # GPU ONNX Runtime on x86-64 (face tracker, Silero, Kokoro); Arm hosts keep the CPU build below.
+  "onnxruntime-gpu[cuda,cudnn]>=1.23 ; platform_machine == 'x86_64'",
 ]
 
 [project.optional-dependencies]
@@ -68,6 +70,11 @@ python-preference = "system"
 environments = [
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
   "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+# onnxruntime and onnxruntime-gpu install the same module, so the CPU build is kept off x86-64 where the
+# GPU build replaces it. Jetson hosts install the Jetson AI Lab GPU wheel over the CPU build after sync.
+override-dependencies = [
+  "onnxruntime ; platform_machine == 'aarch64'",
 ]
 constraint-dependencies = [
   "aiortc==1.16.0",

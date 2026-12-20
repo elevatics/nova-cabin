@@ -12,7 +12,7 @@ from PIL import Image
 
 from .camera import Camera
 from .dms import DmsLoop, HailoDmsModels
-from .face_track import HailoFaceTracker
+from .face_track import HailoFaceTracker, detector_factory
 from .vlm import DEFAULT_IDLE_S, QUESTIONS, make_vlm
 
 log = logging.getLogger("vision")
@@ -84,7 +84,7 @@ def install(engine) -> None:
         camera = Camera()
     camera.start()
     engine.camera = camera
-    tracker = HailoFaceTracker()
+    tracker = HailoFaceTracker(detector_factory(engine.cfg.get("FACE_TRACKER", "") or None))
     engine.face_tracker = tracker
 
     events = getattr(engine, "events", None)
