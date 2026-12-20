@@ -511,7 +511,8 @@ def make_vlm(cfg, *, bus=None, speed_kmh: Callable[[], float] | None = None, idl
     ollama_vlm = (os.environ.get("OLLAMA_VLM_MODEL") or cfg.get("OLLAMA_VLM_MODEL", "")).strip()
     provider = (os.environ.get("LLM_PROVIDER") or cfg.get("LLM_PROVIDER", "")).strip().lower()
     if backend == "trt_edgellm" or (backend == "auto" and provider == "trt_edgellm"):
-        return TrtVlm(sock_path=cfg.trt_daemon_sock(), bus=bus, speed_kmh=speed_kmh)
+        model = (os.environ.get("VLM_TRT_MODEL") or cfg.get("VLM_TRT_MODEL", "") or "main").strip()
+        return TrtVlm(sock_path=cfg.trt_daemon_sock(), model=model, bus=bus, speed_kmh=speed_kmh)
     if backend == "ollama" or (backend == "auto" and (ollama_vlm or provider == "ollama")):
         base_url = cfg.ollama_base_url() if hasattr(cfg, "ollama_base_url") else (
             os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
