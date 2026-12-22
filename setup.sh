@@ -2,6 +2,11 @@
 # Nova Cabin setup for a fresh Raspberry Pi 5 (also works on a Linux laptop). Idempotent: re-run it any time.
 #
 #   ./setup.sh               full setup (asks before using sudo or installing uv)
+#   ./setup.sh --demo --pi TARGET   Thor cockpit and LAN peripheral setup
+#   ./setup.sh --dev --pi TARGET    laptop cockpit and LAN peripheral setup
+#   ./setup.sh --demo --host-check  verify installed Thor without pairing a Pi
+#   ./setup.sh --demo --pair-only --pi TARGET  provision LAN peripherals later
+#   ./setup.sh --resume             retry incomplete steps for the same options
 #   ./setup.sh --yes         answer yes to every question (non-interactive)
 #   ./setup.sh --no-apt      skip system packages (they are never installed without a yes)
 #   ./setup.sh --check       only run the doctor (scripts/doctor.py) and exit
@@ -23,14 +28,56 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY="${SETUP_DRY_RUN:-0}"
+SETUP_START_TS="$(date +%s)"
+SETUP_LOG=""
+
+capture_setup() {
+  [[ "$DRY" == 1 || -n "${NOVA_STEP:-}" ]] && return 0
+  local log_dir="${XDG_DATA_HOME:-$HOME/.local/share}/nova-cabin/logs"
+  [[ -z "${NOVA_CABIN_DATA:-}" ]] || log_dir="$NOVA_CABIN_DATA/logs"
+  [[ -z "${SETUP_PREFIX:-}" ]] || log_dir="$SETUP_PREFIX/data/nova-cabin/logs"
+  mkdir -p "$log_dir"
+  chmod 700 "$log_dir"
+  SETUP_LOG="$log_dir/setup-$(date +%Y%m%d-%H%M%S)-$$.log"
+  (umask 077; : > "$SETUP_LOG")
+  exec 3>&1 4>&2
+  exec > >(tee -a "$SETUP_LOG") 2>&1
+}
+
+finish_setup() {
+  local rc=$?
+  trap - EXIT
+  if [[ -n "$SETUP_LOG" ]]; then
+    printf '\nsetup_exit=%s elapsed_seconds=%s\n' "$rc" "$(( $(date +%s) - SETUP_START_TS ))"
+    chmod 600 "$SETUP_LOG"
+  fi
+  return "$rc"
+}
+
+
+
 PREFIX="${SETUP_PREFIX:-}"
 YES=0
 NO_APT=0
 CHECK_ONLY=0
 CUDA=0
 
-for arg in "$@"; do
+args=("$@")
+phase=full
+profile=auto
+resume=0
+pi_target="${PI_TARGET:-}"
+while (($#)); do
+  arg="$1"
+  shift
   case "$arg" in
+    --host-check|--pair-only)
+      [[ "$phase" == full ]] || { echo "Choose one setup phase" >&2; exit 2; }
+      phase="$arg" ;;
+    --demo) profile=demo ;;
+    --dev) profile=dev ;;
+    --resume) resume=1 ;;
+    --pi) pi_target="${1:?supply a Pi SSH target}"; shift ;;
     --yes|-y) YES=1 ;;
     --no-apt) NO_APT=1 ;;
     --check) CHECK_ONLY=1 ;;
@@ -39,6 +86,9 @@ for arg in "$@"; do
     *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
   esac
 done
+
+capture_setup
+trap finish_setup EXIT
 
 if [[ "$CUDA" == 1 ]]; then NEMOTRON_QUANT="${NEMOTRON_QUANT:-f16}"; else NEMOTRON_QUANT="${NEMOTRON_QUANT:-q8_0}"; fi
 case "$NEMOTRON_QUANT" in
@@ -62,10 +112,29 @@ else
   VENV="$ROOT/.venv"
   SCRATCH="$HOME/.cache/nova-cabin"
 fi
+if [[ "$profile" == auto ]]; then
+  profile=desktop
+  if [[ -r /proc/device-tree/model ]]; then
+    if grep -aiq 'Thor' /proc/device-tree/model; then profile=demo
+    elif grep -aiq 'Raspberry Pi' /proc/device-tree/model; then profile=pi; fi
+  fi
+fi
+if [[ "$profile" == demo && -z "$PREFIX" ]]; then
+  export NOVA_HOME="${NOVA_HOME:-$HOME/.nova}"
+  export NOVA_MODEL_HOME="${NOVA_MODEL_HOME:-$NOVA_HOME/models}"
+  export HF_HOME="${HF_HOME:-$NOVA_MODEL_HOME/huggingface}"
+fi
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-MODELS="$DATA_HOME/drive-os/models"
-NOVA_MODELS="$DATA_HOME/nova-cabin/models"
-HUB="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+if [[ -n "${NOVA_MODEL_HOME:-}" ]]; then
+  NOVA_MODELS="${NOVA_MODEL_HOME/#\~/$HOME}"
+  MODELS="$NOVA_MODELS/drive-os"
+  HF_DEFAULT="$NOVA_MODELS/huggingface"
+else
+  MODELS="$DATA_HOME/drive-os/models"
+  NOVA_MODELS="$DATA_HOME/nova-cabin/models"
+  HF_DEFAULT="$HOME/.cache/huggingface"
+fi
+HUB="${HF_HUB_CACHE:-${HF_HOME:-$HF_DEFAULT}/hub}"
 DRIVEOS_SRC="$SCRATCH/drive-os-src"
 UV=""
 CUDA_LIB=""
@@ -74,7 +143,6 @@ TRANSCRIBE_CUDA_REF="adfc502"
 FAILED=()
 STEP_IDX=0
 STEP_TOTAL=15
-SETUP_START_TS="$(date +%s)"
 
 say()  { printf '%s\n' "$*"; }
 ok()   { printf '  ok   %s\n' "$*"; }
@@ -136,6 +204,10 @@ pip_install() {
 uv_sync() {
   local extra=("$@") lock=()
   [[ -f "$ROOT/uv.lock" ]] && lock=(--frozen)
+  if [[ "$profile" == demo ]]; then
+    [[ -n "$UV" ]] || { bad "Install uv to preserve the Thor GPU runtime"; return 1; }
+    extra+=(--no-install-package onnxruntime)
+  fi
   if [[ -n "$UV" ]]; then
     run env UV_PROJECT_ENVIRONMENT="$VENV" "$UV" sync --project "$ROOT" --no-dev --inexact "${lock[@]}" "${extra[@]}"
   elif [[ "$*" == *"--extra pi"* ]]; then
@@ -570,9 +642,26 @@ step_audio() {
 
 step_map() {
   step map "map service (prebuilt, if shipped)"
+  local drive="${DRIVEOS_SOURCE:-$ROOT/../drive-os}"
+  if [[ -f "$drive/hmi_lvgl/src/map/map_engine.c" ]]; then
+    local arch=x64
+    [[ "$(uname -m)" != aarch64 ]] || arch=arm64
+    local preset="linux-gnu-$arch-egl"
+    local sdk="${DOS_MAPLIBRE_PREFIX:-$drive/hmi_lvgl/.deps/maplibre/$preset/maplibre-native-c-$preset}"
+    if [[ -f "$sdk/include/maplibre_native_c.h" ]]; then
+      run cmake -S mapservice -B mapservice/build -DDOS_MAP_DIR="$drive/hmi_lvgl/src/map" -DDOS_INC_DIR="$drive/hmi_lvgl/src" -DDOS_MAPLIBRE_PREFIX="$sdk"
+      run cmake --build mapservice/build --target nova_map -j2
+      return 0
+    fi
+  fi
+  [[ -s mapservice/build/libnova_map.so || -s packaging/map-service/libnova_map.so ]] && return 0
   local pkg
   pkg="$(ls "$ROOT"/packaging/vendor/map-service-*.tar.gz 2>/dev/null | sort | tail -n1 || true)"
-  if [[ -z "$pkg" ]]; then say "  no prebuilt map service in packaging/vendor; the 2D map is used"; return 0; fi
+  if [[ -z "$pkg" ]]; then
+    [[ "$profile" != demo || "$DRY" == 1 ]] || bad "3D map missing. Set DRIVEOS_SOURCE and DOS_MAPLIBRE_PREFIX."
+    say "  no prebuilt map service in packaging/vendor; the 2D map is used"
+    return 0
+  fi
   run mkdir -p "$ROOT/packaging/map-service"
   run tar -xzf "$pkg" -C "$ROOT/packaging/map-service"
 }
@@ -596,6 +685,11 @@ step_env() {
   if [[ -n "$PREFIX" ]]; then say "  skipped (SETUP_PREFIX)"; return 0; fi
   if [[ ! -f "$ROOT/.env" ]]; then
     run install -m 600 "$ROOT/.env.example" "$ROOT/.env"
+    if [[ ( "$profile" == demo || "$profile" == dev ) && "$DRY" != 1 ]]; then
+      sed -i -e 's/^LLM_PROVIDER=.*/LLM_PROVIDER=trt_edgellm/' -e 's/^TTS_PROVIDER=.*/TTS_PROVIDER=phonon/' \
+        -e 's/^STT_PROVIDER=.*/STT_PROVIDER=cuda_cohere/' \
+        -e 's/^DSPY_ROUTER_ENABLED=.*/DSPY_ROUTER_ENABLED=false/' -e 's/^DSPY_FIREWALL_ENABLED=.*/DSPY_FIREWALL_ENABLED=false/' "$ROOT/.env"
+    fi
   else
     run chmod 600 "$ROOT/.env"
     say "  .env exists; existing values stay, new settings from .env.example are added"
@@ -604,6 +698,12 @@ step_env() {
     local added
     added="$(python3 "$ROOT/scripts/env_sync.py" --example "$ROOT/.env.example" --env "$ROOT/.env" | tr '\n' ' ')"
     [[ -z "$added" ]] || say "  added to .env from .env.example: $added"
+    if [[ "$profile" == dev ]]; then
+      fill_env_blank TRT_DAEMON_SOCK "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/nova-trt-thor.sock"
+      fill_env_blank CUDA_STT_URL http://localhost:18766
+    elif [[ "$profile" == demo ]]; then
+      fill_env_blank CUDA_STT_URL http://localhost:8766
+    fi
     fill_env_blank SILERO_MODEL "$NOVA_MODELS/silero_vad.onnx"
     fill_env_blank SMART_TURN_MODEL "$NOVA_MODELS/smart-turn-v3.2-cpu.onnx"
     if [[ "$CUDA" == 1 && -z "$CUDA_LIB" && -f "$NOVA_MODELS/transcribe-cuda/libtranscribe.so" ]]; then
@@ -616,7 +716,7 @@ step_env() {
     fi
     [[ -z "$pick" ]] || fill_env_blank NEMOTRON_MODEL "$pick"
     [[ -z "$CUDA_LIB" ]] || fill_env_blank TRANSCRIBE_LIBRARY "$CUDA_LIB"
-    say "  add your API keys to $ROOT/.env (OPENROUTER_API_KEY at least)"
+    say "  configure credentials for selected providers with nova vault"
   else
     say "  + add settings missing from .env, then set SILERO_MODEL, SMART_TURN_MODEL, NEMOTRON_MODEL and TRANSCRIBE_LIBRARY when blank"
   fi
@@ -677,13 +777,153 @@ if [[ "$CHECK_ONLY" == 1 ]]; then
 fi
 
 ALL_STEPS="preflight apt uv venv requirements driveos driveauth models cuda realsense audio map env desktop check"
-RUN_STEPS=( ${SETUP_STEPS:-$ALL_STEPS} )
+step_store() {
+  step store "shared inference storage"
+  run bash scripts/thor_setup.sh prepare
+  awk '/MemAvailable/ {print "Available memory (GiB)", int($2/1048576)}' /proc/meminfo
+}
+
+step_cached_voice() {
+  step cached_voice "reuse verified local Phonon weights"
+  local repo=models--gradium--phonon-31m-en
+  local source="$HOME/.cache/huggingface/hub/$repo" expected file
+  [[ "$profile" == demo && -z "$PREFIX" && -d "$source" && ! -e "$HUB/$repo" && ! -L "$HUB/$repo" ]] || return 0
+  expected="$(awk -F'|' '$1=="phonon-31m-en"{print $3}' models.lock)"
+  [[ -n "$expected" ]] || return 0
+  local files=("$source"/snapshots/*/model.safetensors)
+  [[ "${#files[@]}" == 1 && -f "${files[0]}" ]] || return 0
+  file="${files[0]}"
+  [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$expected" ]] || return 0
+  run mkdir -p "$HUB"
+  run ln -sT "$source" "$HUB/$repo"
+}
+
+step_inference() {
+  step inference "accelerator dependencies and engine cache"
+  if [[ -n "${NOVA_GPU_REQUIREMENTS:-}" ]]; then
+    pip_install --require-hashes -r "$NOVA_GPU_REQUIREMENTS"
+  fi
+  run bash scripts/thor_setup.sh check || bad "Verify TRT_PYTHON, ASR_PYTHON and GPU runtime wheels"
+  if [[ "$DRY" != 1 ]]; then
+    local detector="${FACE_MODEL:-$NOVA_MODEL_HOME/scrfd_2.5g_kps.onnx}"
+    if [[ ! -s "$detector" ]]; then
+      bad "SCRFD weights missing. Provision scrfd_2.5g_kps.onnx under NOVA_MODEL_HOME or export FACE_MODEL."
+    elif ! "$VENV/bin/python" -c 'from cabin.vision.scrfd_onnx import model_path; import onnxruntime as ort; raise SystemExit(not (model_path().is_file() and "CUDAExecutionProvider" in ort.get_available_providers()))'; then
+      bad "Check SCRFD model path and ONNX CUDA provider"
+    fi
+    local cache="${TRT_EDGE_CACHE:-$NOVA_MODEL_HOME/trt-edgellm}"
+    [[ -n "$(find "$cache/engines" -type f -size +0c -print -quit)" ]] || bad "No cached engines. Adopt an existing cache or review first-build settings."
+  fi
+}
+
+step_pair() {
+  step pair "LAN peripherals"
+  # Seal before pairing can make a backup of the app configuration.
+  run "$VENV/bin/nova" vault seal || { bad "Cannot seal credentials before pairing"; return 1; }
+  if [[ -z "$pi_target" && "$DRY" != 1 && -t 0 ]]; then
+    read -r -t 90 -p "Pi SSH alias or user@host (blank for saved pairing): " pi_target || true
+  fi
+  if [[ -n "$pi_target" ]]; then
+    [[ "$pi_target" =~ ^[[:alnum:]_][[:alnum:]_.@+-]*$ ]] || { bad "Invalid Pi SSH target"; return 1; }
+    if [[ "$DRY" != 1 && "$resume" == 1 && -f "$NOVA_STATE/paired" && "$(<"$NOVA_STATE/paired")" == "$pi_target" ]] && "$VENV/bin/nova" pi check --no-frame; then
+      ok "paired peripheral checks passed"
+    else
+      run "$VENV/bin/nova" pi setup "$pi_target" --via lan --source "${PI_SOURCE:-local}" || bad "Pi setup incomplete"
+      if [[ "$DRY" != 1 && ${#FAILED[@]} == 0 ]]; then printf '%s\n' "$pi_target" > "$NOVA_STATE/paired"; fi
+    fi
+  fi
+  if [[ "$DRY" != 1 ]] && grep -qE '^SESSION_TOKEN_SECRET=[^#[:space:]]+' .env; then
+    run "$VENV/bin/nova" vault seal
+  fi
+  run "$VENV/bin/nova" pi status || bad "Pi status unavailable"
+  run "$VENV/bin/nova" pi check --no-frame
+}
+
+step_summary() {
+  step summary "configuration and vault status"
+  run "$VENV/bin/nova" status
+  if [[ "$profile" == demo || "$profile" == dev ]]; then
+    run "$VENV/bin/nova" trt-daemon --check || bad "Check inference service or development tunnel"
+    if [[ "$DRY" != 1 ]]; then
+      local endpoint
+      endpoint="$("$VENV/bin/python" -c 'from cabin.config import Settings; print(Settings.load().get("CUDA_STT_URL"))')"
+      if [[ -z "$endpoint" ]] || ! curl --max-time 5 --noproxy localhost,127.0.0.1 -fsS "${endpoint%/}/healthz" |
+          python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(not (d.get("ok") and "cuda_cohere" in d["loaded_models"]))'; then
+        bad "Cohere unavailable. Check CUDA_STT_URL and the speech service."
+      fi
+    fi
+  fi
+}
+
+if [[ "$profile" == demo ]]; then
+  ALL_STEPS="preflight store cached_voice apt uv venv requirements driveos driveauth models cuda realsense audio map env desktop inference pair summary check"
+elif [[ -n "$pi_target" || "$profile" == dev ]]; then
+  ALL_STEPS="${ALL_STEPS% check} pair summary check"
+fi
+if [[ "$phase" != full ]]; then
+  [[ "$profile" == demo && -z "${SETUP_STEPS:-}" ]] || { echo "Use --demo without SETUP_STEPS for this phase" >&2; exit 2; }
+  if [[ "$phase" == --host-check ]]; then
+    ALL_STEPS="preflight inference summary check"
+    export NOVA_READ_ONLY=1
+    unset NOVA_GPU_REQUIREMENTS
+  else
+    [[ -n "$pi_target" ]] || { echo "Supply --pi TARGET for pairing" >&2; exit 2; }
+    ALL_STEPS="pair summary check"
+  fi
+fi
+read -ra RUN_STEPS <<< "${SETUP_STEPS:-$ALL_STEPS}"
 STEP_TOTAL="${#RUN_STEPS[@]}"
-SETUP_START_TS="$(date +%s)"
+if [[ -n "${NOVA_STEP:-}" ]]; then
+  STEP_IDX="$NOVA_INDEX"
+  SETUP_START_TS="$NOVA_STARTED"
+  UV="$(command -v uv || true)"
+  if [[ -z "$UV" && -x "$HOME/.local/bin/uv" ]]; then UV="$HOME/.local/bin/uv"; fi
+  "step_$NOVA_STEP"
+  exit "${#FAILED[@]}"
+fi
+
+echo "Setup profile: $profile"
+state="$SCRATCH/setup-state"
+if [[ "$DRY" != 1 ]]; then
+  mkdir -p -m 700 "$state"
+  signature="$( { printf '%s\0' "$ROOT" "$profile" "$VENV" "$NOVA_MODELS" "$pi_target" "$CUDA" "$NEMOTRON_QUANT" "$NO_APT"; sha256sum setup.sh models.lock pyproject.toml uv.lock; } | sha256sum | cut -d' ' -f1)"
+  state="$state/$signature"
+  mkdir -p -m 700 "$state"
+fi
+blocked=()
 for s in "${RUN_STEPS[@]}"; do
   declare -F "step_$s" >/dev/null || { echo "unknown step: $s" >&2; exit 2; }
-  "step_$s"
+  if [[ "$DRY" == 1 ]]; then "step_$s"; continue; fi
+  case "$s" in
+    requirements|driveos|driveauth|realsense|pair|summary)
+      if [[ ! -x "$VENV/bin/python" ]]; then
+        blocked+=("$s requires venv"); ((++STEP_IDX)); continue
+      fi ;;
+  esac
+  if [[ "$resume" == 1 && -f "$state/$s" ]]; then
+    case "$s" in
+      requirements|driveos|driveauth)
+        module=PySide6
+        [[ "$s" != driveos ]] || module=driveos
+        [[ "$s" != driveauth ]] || module=driveauth_edge
+        if timeout 15 "$VENV/bin/python" -c 'import importlib.util,sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)' "$module"; then
+          step "$s" "already installed"; continue
+        fi ;;
+    esac
+  fi
+  rm -f -- "$state/$s"
+  tty_opts=()
+  if [[ "$s" == pair && -t 0 ]]; then tty_opts=(--foreground); fi
+  if NOVA_STATE="$state" NOVA_STEP="$s" NOVA_INDEX="$STEP_IDX" NOVA_STARTED="$SETUP_START_TS" timeout "${tty_opts[@]}" -k 15 "${SETUP_TIMEOUT:-3600}" bash "$ROOT/setup.sh" "${args[@]}"; then
+    touch "$state/$s"
+  else
+    rc=$?
+    [[ "$rc" != 130 && "$rc" != 143 ]] || exit "$rc"
+    bad "$s failed (exit $rc). Review the transcript and rerun with --resume."
+  fi
+  ((++STEP_IDX))
 done
+if (( ${#blocked[@]} )); then FAILED+=("${blocked[@]}"); fi
 
 say
 if ((${#FAILED[@]})); then
@@ -694,9 +934,20 @@ fi
 if [[ "$DRY" == 1 ]]; then
   say "Dry run complete; nothing was changed."
 else
+  if [[ "$phase" == --host-check ]]; then
+    say "Thor host checks passed. LAN peripherals remain unverified. Connect the Pi and run ./nova setup --demo --pair-only --pi TARGET"
+    exit 0
+  fi
   say "Setup complete in $(fmt_dur $(( $(date +%s) - SETUP_START_TS ))). Run: $VENV/bin/python $ROOT/main.py"
   say "  Models : $NOVA_MODELS | $MODELS"
   say "  Vault  : $HOME/.config/nova-cabin/vault.key"
   say "  Logs   : $DATA_HOME/nova-cabin/logs"
-  say "  CLI    : ./nova doctor | ./nova logs --export | ./nova run"
+  say "  CLI    : ./nova doctor | ./nova logs export --setup | ./nova run"
+  if [[ -z "${SETUP_STEPS:-}$PREFIX" && -t 0 && "$YES" == 0 ]]; then
+    read -r -t 30 -p "Launch Nova now? [y/N] " launch || launch=n
+    if [[ "$launch" =~ ^[Yy]$ ]]; then
+      finish_setup
+      exec "$VENV/bin/nova" run >&3 2>&4
+    fi
+  fi
 fi

@@ -218,3 +218,18 @@ async def test_short_final_logs_unused(fake, caplog):
     fake.scripts = [["a"]]
     msgs = await final_log(FakeEngine(), None, caplog)
     assert msgs == ["listener final state=thinking used=False text_len=1"]
+
+
+@aio
+@pytest.mark.parametrize("bearing,blocks,expected", [(0, 0, 0), (0, 5, 0), (120, 16, 0), (0, 16, 1)])
+async def test_playback_gap_requires_sustained_driver(bearing, blocks, expected):
+    from types import SimpleNamespace
+    from cabin.frontend.gate import DriverGate
+    gate = EchoGate()
+    gate.direction = SimpleNamespace(read=lambda: bearing, close=lambda: None)
+    gate.zone = DriverGate()
+    frames = [*ECHO, start(), *[audio(-15, -20) for _ in range(blocks)],
+              *[audio(-65) for _ in range(30)], stop(), SleepFrame(.1)]
+    down, _ = await run_test(Pipeline([gate]), frames_to_send=frames)
+    assert len(kinds(down, VADUserStartedSpeakingFrame)) == expected
+    assert len(kinds(down, VADUserStoppedSpeakingFrame)) == expected

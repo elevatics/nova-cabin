@@ -46,6 +46,7 @@ class _CudaTurn:
 
     session: Any
     pcm: bytearray = field(default_factory=bytearray)
+    pending: asyncio.Task | None = None
     stopped: bool = False
     speech_end_at: float | None = None
 
@@ -128,7 +129,7 @@ class CudaStreamingSTTService(STTService):
             turn = self._q_turn
             if turn is not None:
                 turn.pcm.extend(frame.audio)
-                self._spawn(self._feed_chunk(turn, frame.audio))
+                self._queue_audio(turn, frame.audio)
             else:
                 if self._tap_active:
                     self._tap_pcm.extend(frame.audio)
@@ -144,9 +145,13 @@ class CudaStreamingSTTService(STTService):
             self._rolling.clear()
             self.cancel_tap_turn()
 
-    async def _feed_chunk(self, turn: _CudaTurn, pcm: bytes) -> None:
-        if turn.stopped or not pcm:
-            return
+    def _queue_audio(self, turn: _CudaTurn, pcm: bytes) -> None:
+        if pcm and not turn.stopped:
+            turn.pending = self._spawn(self._feed_chunk(turn, pcm, turn.pending))
+
+    async def _feed_chunk(self, turn: _CudaTurn, pcm: bytes, previous=None) -> None:
+        if previous is not None:
+            await previous
         try:
             await turn.session.feed(pcm)
         except Exception as exc:  # noqa: BLE001
@@ -181,7 +186,7 @@ class CudaStreamingSTTService(STTService):
         turn = _CudaTurn(session=session, pcm=bytearray(initial))
         self._q_turn = turn
         if initial:
-            self._spawn(self._feed_chunk(turn, initial))
+            self._queue_audio(turn, initial)
 
     def _queue_stop(self, frame: VADUserStoppedSpeakingFrame) -> None:
         turn, self._q_turn = self._q_turn, None
@@ -214,6 +219,8 @@ class CudaStreamingSTTService(STTService):
         await self._run_final(turn, pcm)
 
     async def _run_final(self, turn: _CudaTurn, pcm: bytes) -> None:
+        if turn.pending is not None:
+            await turn.pending
         if len(pcm) < MIN_FINAL_S * BYTES_PER_S:
             with suppress(Exception):
                 await turn.session.cancel()

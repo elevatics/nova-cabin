@@ -478,7 +478,10 @@ class SimBrain:
 
     def _say_plan_trip(self, r):
         s = f"Your trip to {r['destination']} is {r['distance']}, about {r['drive_time']} of driving."
-        if r.get("charging_stops"):
+        if "arrival_fuel_pct" in r:
+            s += (" You'll need to refuel." if r.get("refuel_needed")
+                  else f" You'll arrive with about {r['arrival_fuel_pct']}% fuel.")
+        elif r.get("charging_stops"):
             n = r["charging_stops"]
             loc = r.get("charge_location")
             where = (f" in {loc}" if n == 1 else f", the first in {loc}") if loc else ""
@@ -605,4 +608,6 @@ class SimBrain:
         return "Done — " + " and ".join(bits) + "."
 
     def _say_vehicle_status(self, r):
+        if r.get("gasoline"):
+            return f"Fuel is at {r['fuel_pct']:g}% with about {r['fuel_range_km']:g} km of range."
         return f"You're at {r['battery_pct']:.0f}% with about {r['range_mi']} mi of range."

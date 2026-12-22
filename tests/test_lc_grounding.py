@@ -266,3 +266,22 @@ def test_real_facts_with_negation_pass_quality():
 def test_live_meta_claims_still_dropped_after_narrowing():
     for text in META_CLAIMS:
         assert not good_claim(text), text
+
+
+def test_length_limit_retries_once_with_compact_findings():
+    from types import SimpleNamespace
+    from openai import LengthFinishReasonError
+
+    requests = []
+
+    async def invoke(messages, config=None):
+        requests.append(messages)
+        if len(requests) == 1:
+            raise LengthFinishReasonError(completion=SimpleNamespace(usage=None))
+        return {"subtopic": "Topic", "claims": [], "covered": False}
+
+    model = SimpleNamespace(with_structured_output=lambda _: SimpleNamespace(ainvoke=invoke))
+    msgs = [ToolMessage(content="Evidence", tool_call_id="t1")]
+    assert not asyncio.run(rescue_findings(model, "Topic", msgs)).covered
+    assert len(requests) == 2 and requests[0][1] == requests[1][1]
+    assert "ONE claim" in requests[1][0][1]

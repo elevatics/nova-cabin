@@ -75,7 +75,8 @@ def _journal_cmd(since: str | None, day: str | None, last: int | None) -> str:
 
 
 def collect_pi_bundle(profile: PiProfile, remote: Remote, *, since: str | None, day: str | None,
-                      last: int | None, workdir: Path, env_file: Path) -> PiBundle:
+                      last: int | None, workdir: Path, env_file: Path,
+                      include_setup: bool = False) -> PiBundle:
     if not (since or day or last):
         since = "24h"
     try:
@@ -98,7 +99,8 @@ def collect_pi_bundle(profile: PiProfile, remote: Remote, *, since: str | None, 
 
     files: dict[str, bytes] = {}
     try:
-        files.update(_pull_export(profile, remote, since=since, day=day, last=last, workdir=workdir))
+        files.update(_pull_export(profile, remote, since=since, day=day, last=last,
+                                  workdir=workdir, include_setup=include_setup))
     except _ExportFailed as exc:
         files["pi/EXPORT_FAILED.txt"] = (scrub_text(str(exc)) + "\n").encode()
     except (OSError, zipfile.BadZipFile) as exc:
@@ -121,7 +123,8 @@ class _ExportFailed(Exception):
     pass
 
 
-def _pull_export(profile: PiProfile, remote: Remote, *, since, day, last, workdir: Path) -> dict[str, bytes]:
+def _pull_export(profile: PiProfile, remote: Remote, *, since, day, last, workdir: Path,
+                 include_setup: bool = False) -> dict[str, bytes]:
     home = profile.home.rstrip("/") or "~"
     stamp = time.strftime("%Y%m%d-%H%M%S")
     zip_rel = f"{home}/exports/pi-{stamp}.zip"
@@ -132,10 +135,12 @@ def _pull_export(profile: PiProfile, remote: Remote, *, since, day, last, workdi
         flags += f" --day {shlex.quote(day)}"
     if last:
         flags += f" --last {int(last)}"
+    if include_setup:
+        flags += " --setup"
     nova = remote_path(f"{home}/nova-cabin/.venv/bin/nova")
     cmd = (
         f"p={remote_path(zip_rel)}; mkdir -p \"$(dirname \"$p\")\" && "
-        f"{{ NOVA_CABIN_DATA={remote_path(home)} {nova} --env {remote_path(home + '/config/daemon.env')} "
+        f"{{ {nova} --env {remote_path(home + '/config/daemon.env')} "
         f"logs --export \"$p\" --no-pi --no-doctor{flags} >/dev/null && printf '%s\\n' \"$p\"; }} "
         f"|| {{ rc=$?; rm -f \"$p\"; exit $rc; }}"
     )

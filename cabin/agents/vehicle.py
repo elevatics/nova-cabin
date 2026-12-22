@@ -158,7 +158,7 @@ class VehicleAgent(Agent):
             self.log_action("set_climate", args, str(ctx.get("source") or "user"))
         v = self.engine.vehicle.snapshot()
         state = {k: v[k] for k in ("cabin_temp_f", "seat_heat", "fan", "ac_on", "lat", "lon", "fix_state",
-                                   "battery_pct", "range_mi") if k in v}
+                                   "battery_pct", "range_mi", "gasoline", "fuel_pct", "fuel_range_km") if k in v}
         return {"state": state}, (f"Cabin {state['cabin_temp_f']:.0f} °F, seat heat {state['seat_heat']}, "
                                   f"fan {state['fan']}, A/C {'on' if state['ac_on'] else 'off'}")
 

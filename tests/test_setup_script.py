@@ -231,3 +231,15 @@ def test_nemotron_env_pick_never_pairs_f16_with_cpu_wheel(tmp_path):
 def test_cuda_step_rejects_unloadable_library():
     text = SETUP.read_text()
     assert "grep 'not found'" in text and "CUDA library cannot load" in text
+
+
+def test_demo_host_check_and_later_pairing(tmp_path):
+    host = _dry(tmp_path, "--demo", "--host-check")
+    assert host.returncode == 0, host.stderr
+    assert re.findall(r"STEP (\w+):", host.stdout) == ["preflight", "inference", "summary", "check"]
+    assert "pi setup" not in host.stdout
+    pair = _dry(tmp_path, "--demo", "--pair-only", "--pi", "peripheral", "--resume")
+    assert pair.returncode == 0, pair.stderr
+    assert re.findall(r"STEP (\w+):", pair.stdout) == ["pair", "summary", "check"]
+    assert "--source local" in pair.stdout and "--no-frame" in pair.stdout
+    assert _dry(tmp_path, "--demo", "--pair-only", env={"PI_TARGET": ""}).returncode == 2

@@ -490,7 +490,7 @@ def test_rupees_are_spoken_as_rupees_and_paise():
 
 def inr_cart(total: float) -> dict:
     return {"lines": [{"item_id": "i1", "name": "Lime soda", "qty": 1, "unit_price": total, "options": {}}],
-            "total": total, "currency": "INR", "place": {"id": "p_padma", "name": "New Padma Hotel"}}
+            "total": total, "currency": "INR", "place": {"id": "p_kitchen", "name": "Sample Kitchen"}}
 
 
 @arun
@@ -506,7 +506,7 @@ async def test_an_order_under_the_card_minimum_never_opens_a_checkout(home):
 
 def two_sodas() -> dict:
     return {"lines": [{"item_id": "s", "name": "Lime soda", "qty": 2, "unit_price": 36.8, "options": {}}],
-            "total": 77.28, "currency": "INR", "place": {"id": "p_padma", "name": "New Padma Hotel"}}
+            "total": 77.28, "currency": "INR", "place": {"id": "p_kitchen", "name": "Sample Kitchen"}}
 
 
 def _now():
@@ -527,27 +527,27 @@ async def test_order_status_before_any_order(home):
 async def test_order_status_names_the_paid_order_with_its_items(home):
     _eng, pay = make(home)
     pay.known_merchant = lambda _id: True
-    seed_known(pay, "p_padma")
+    seed_known(pay, "p_kitchen")
     await pay.begin(two_sodas())
-    assert "a checkout for ₹77.28 at New Padma Hotel is open" in pay.status_line(_now())
+    assert "a checkout for ₹77.28 at Sample Kitchen is open" in pay.status_line(_now())
     await pay.intercept("approve")
     await wait_task(pay)
     line = pay.status_line(_now())
     assert "no checkout is open" in line
-    assert "New Padma Hotel" in line and "2x Lime soda" in line and "₹77.28" in line and "paid" in line
+    assert "Sample Kitchen" in line and "2x Lime soda" in line and "₹77.28" in line and "paid" in line
 
 
 @arun
 async def test_order_status_survives_a_restart(home):
     _eng, pay = make(home)
     pay.known_merchant = lambda _id: True
-    seed_known(pay, "p_padma")
+    seed_known(pay, "p_kitchen")
     await pay.begin(two_sodas())
     await pay.intercept("approve")
     await wait_task(pay)
     _eng2, pay2 = make(home)                                # the app restarts; the ledger is on disk
     line = pay2.status_line(_now())
-    assert "2x Lime soda" in line and "New Padma Hotel" in line and "no longer exist" in line
+    assert "2x Lime soda" in line and "Sample Kitchen" in line and "no longer exist" in line
 
 
 def test_the_order_status_is_in_the_system_message(brain, home):
@@ -600,7 +600,38 @@ def test_an_active_route_is_in_the_system_message(brain, home):
     from respond_rig import ScriptedLLM, text
     rig = brain(llm=ScriptedLLM([text("x")]))
     eng = rig.eng
-    eng.nav = SimpleNamespace(agent=SimpleNamespace(active=True, dest=SimpleNamespace(name="Tiruchi Sakthi Vilas")))
-    assert "Navigation is active to Tiruchi Sakthi Vilas" in eng._system()["content"]
+    eng.nav = SimpleNamespace(agent=SimpleNamespace(active=True, dest=SimpleNamespace(name="Example Diner")))
+    assert "Navigation is active to Example Diner" in eng._system()["content"]
     eng.nav.agent.active = False
     assert "Navigation is active" not in eng._system()["content"]
+
+
+@pytest.mark.parametrize("phrase", [
+    "Okay, please approve with Face ID.",
+    "Yes, go ahead and approve the payment using my face I D.",
+    "So, use FaceID please.",
+])
+@arun
+async def test_spoken_face_approval_stops_before_model(home, phrase):
+    from cabin.engine import Engine
+
+    eng, pay = make(home, PAY_SIM_FACE="accept")
+    seed_known(pay)
+    await pay.begin(cart(4.0))
+    assert await Engine._intercept(eng, phrase)
+    await wait_task(pay)
+    assert pay.ledger.entries()[-1].payload["method"] == "face"
+
+
+@arun
+async def test_face_requests_without_clear_approval_never_start_verification(home):
+    from cabin.engine import Engine
+
+    eng, pay = make(home)
+    assert await Engine._intercept(eng, "Please approve with Face ID")
+    assert "no payment" in eng.spoken[-1]
+    await pay.begin(cart())
+    for phrase in ("Don't approve with Face ID", "How do I approve with Face ID?", "Face ID, not yet"):
+        assert await Engine._intercept(eng, phrase)
+        assert pay.co.task is None
+        assert "didn't start" in eng.spoken[-1]

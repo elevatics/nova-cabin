@@ -122,13 +122,13 @@ def test_sensitive_rules_cover_categories():
 async def test_sensitive_sends_only_redacted_subject():
     jev = FakeJev({"sensitive_health": {"value": 0.9}})
     get_redactor().reset()
-    out = await sensitive([("dr.rao@private-office.org", "Rao, call me on rao.family@gmail.com"),
+    out = await sensitive([("sender@example.invalid", "Contact the office at recipient@example.invalid"),
                            ("noreply@x.com", "Your verification code is 1234")], jev)
     assert out[1] == "codes"
     assert out[0] == "health"
     assert len(jev.states) == 1
     sent = json.dumps(jev.states[0])
-    assert "rao.family@gmail.com" not in sent and "private-office" not in sent and "dr.rao" not in sent
+    assert "recipient@example.invalid" not in sent and "example.invalid" not in sent and "sender@" not in sent
     assert "<EMAIL_" in sent
 
 

@@ -48,9 +48,13 @@ async def _run_engine_tool(engine, name: str, args: dict) -> str:
 def vss_tools(engine) -> list[StructuredTool]:
     """Read and control COVESA VSS vehicle signals (Powertrain/Brake/Steering/ADAS writes forbidden)."""
 
-    async def vss_get_signals(signals: list[str] | None = None, prefix: str = "") -> str:
-        """Read COVESA VSS vehicle signals by signal name list or prefix."""
-        return await _run_engine_tool(engine, "vss_get_signals", {"signals": signals, "prefix": prefix})
+    async def vss_get_signals(signals: list[str] | None = None, prefix: str = "", domain: str = "") -> str:
+        """Read a vehicle domain such as Door for current state, controls and limits, or query raw VSS signals."""
+        return await _run_engine_tool(engine, "vss_get_signals", {"signals": signals, "prefix": prefix, "domain": domain})
+
+    async def vss_set_feature(action: str, value: bool | float | str) -> str:
+        """Set a simulator control using its exact action and allowed value from vss_get_signals(domain)."""
+        return await _run_engine_tool(engine, "vss_set_feature", {"action": action, "value": value})
 
     async def vss_diagnostics() -> str:
         """Read traction battery SOC, range, speed, tire pressures, and OBD DTCs."""
@@ -103,6 +107,7 @@ def vss_tools(engine) -> list[StructuredTool]:
 
     return [
         StructuredTool.from_function(coroutine=vss_get_signals, name="vss_get_signals"),
+        StructuredTool.from_function(coroutine=vss_set_feature, name="vss_set_feature"),
         StructuredTool.from_function(coroutine=vss_diagnostics, name="vss_diagnostics"),
         StructuredTool.from_function(coroutine=vss_set_hvac, name="vss_set_hvac"),
         StructuredTool.from_function(coroutine=vss_set_aperture, name="vss_set_aperture"),

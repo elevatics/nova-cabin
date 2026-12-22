@@ -4,6 +4,7 @@ import "components"
 
 Window {
     id: win
+    readonly property string defaultDriver: typeof driverName !== "undefined" ? driverName : "Driver"
     width: 1920; height: 1080
     visible: true
     color: Theme.bgTop
@@ -45,7 +46,13 @@ Window {
         Image { source: Theme.asset("amb_violet.png"); width: 900; height: 700; x: 560; y: 620; opacity: 0.35 }
 
         AvatarStage {
-            id: avatar; x: 0; y: Theme.statusH; width: 960; height: 820
+            id: avatar
+            y: Theme.statusH; width: 960; height: 820
+            // The portrait starts 210 px inside the stage. Keep its left edge
+            // on screen through the breathing animation, including the shoulder.
+            transformOrigin: Item.Left
+            scale: 0.86
+            x: 6 - 210 * scale
             rig: avatarRig
             mode: assistant.state
             level: stage.level
@@ -62,7 +69,7 @@ Window {
 
         StatusBar {
             id: status; width: parent.width; z: 50
-            driverName: typeof driverName !== "undefined" ? driverName : "Driver"
+            driverName: presence && presence.state === "driver" && presence.name ? presence.name : win.defaultDriver
             outsideTemp: assistant.outside
             simulation: assistant.simulation
             gpsState: assistant.gpsState
@@ -78,7 +85,7 @@ Window {
         Binding { target: driverSheet.item; property: "driver"; value: assistant.driver; when: driverSheet.status === Loader.Ready }
         Loader { id: briefSheet; active: assistant.briefOpen; source: "components/BriefSheet.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 12; anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 24; z: 45 }
         Binding { target: briefSheet.item; property: "brief"; value: assistant.brief; when: briefSheet.status === Loader.Ready }
-        Loader { id: agentRunStrip; active: Boolean(assistant.agentRun && assistant.agentRun.active); source: "components/AgentRunCard.qml"; x: 822; y: Theme.statusH + 10; width: 1060; z: 38 }
+        Loader { id: agentRunStrip; active: Boolean(assistant.agentRun && assistant.agentRun.active); source: "components/AgentRunCard.qml"; x: convo.x; y: Theme.statusH + 10; width: convo.width; z: 38 }
         Loader { id: vehiclePanel; active: Boolean(assistant.vehiclePanel && assistant.vehiclePanel.open); source: "components/VehicleControlCard.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 18; anchors.leftMargin: 48; anchors.rightMargin: 48; anchors.bottomMargin: Theme.dockH + 24; z: 42 }
         Loader { id: cameraPanel; active: cabinCam.open; source: "components/CameraPanel.qml"; anchors.fill: parent; anchors.topMargin: Theme.statusH + 18; anchors.leftMargin: 48; anchors.rightMargin: 48; anchors.bottomMargin: Theme.dockH + 24; z: 42 }
         // One panel at a time: opening either closes the other.
@@ -101,7 +108,8 @@ Window {
 
         Item {
             id: convo
-            x: 822; y: Theme.statusH + 26; width: 1060
+            x: 576; y: Theme.statusH + 26
+            width: parent.width - x - 38
             height: 1080 - y - 280
             visible: opacity > 0
             opacity: stage.navigating ? 0 : 1
@@ -170,7 +178,7 @@ Window {
         }
 
         NavPanel {
-            x: 822; y: Theme.statusH + 26; width: 1060
+            x: convo.x; y: convo.y; width: convo.width
             opacity: stage.navigating ? 1 : 0
             visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: Theme.durMed } }

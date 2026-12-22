@@ -137,7 +137,7 @@ class Commerce:
         rows = []
         for i, p in enumerate(places[:MAX_CARD_ROWS]):
             rows.append({"icon": "pin", "label": self._dist(p.distance_m),
-                         "value": f"{p.name} · ★ {p.rating:.1f}", "tint": "#FFB25E" if i == 0 else "",
+                         "value": p.name + (f" · ★ {p.rating:.1f}" if p.rating else "") + " · Hours unverified", "tint": "#FFB25E" if i == 0 else "",
                          "photo": p.cover})
         first = places[0]
         actions = [{"key": f"shop_open_{i + 1}", "text": f"Menu · {p.name[:22]}", "icon": "grid", "primary": i == 0,
@@ -145,7 +145,7 @@ class Commerce:
         return {"kind": "shop_places", "title": first.name, "subtitle": first.address,
                 "hero": {"kind": "image", "source": first.cover, "label": first.name},
                 "rows": rows, "actions": actions,
-                "places": [{"id": p.id, "name": p.name, "photo": p.cover, "rating": p.rating,
+                "places": [{"id": p.id, "name": p.name, "photo": p.cover, "rating": p.rating or None,
                             "distance": self._dist(p.distance_m)} for p in places]}
 
     def menu_card(self, place: PlaceView, sections: list, badge: str | None = None) -> dict:
@@ -161,7 +161,7 @@ class Commerce:
             for it in [i for i in sections[0][1] if i.name not in listed][:MAX_CARD_ROWS - len(rows)]:
                 rows.append({"icon": "sparkle", "label": price_text(it.base_price.amount, it.base_price.currency),
                              "value": it.name, "photo": self.shop.photos.item(it)})
-        sub = " · ".join(x for x in (place.hours, self._dist(place.distance_m), f"★ {place.rating:.1f}") if x)
+        sub = " · ".join(x for x in (place.hours, self._dist(place.distance_m), f"★ {place.rating:.1f}" if place.rating else "") if x)
         actions = [{"key": "shop_view_cart", "text": "View Cart", "icon": "grid",
                     "payload": {}}] if self.shop.cart else []
         card = {"kind": "shop_menu", "title": place.name, "subtitle": sub,
@@ -272,7 +272,7 @@ class Commerce:
             view = PlaceView(
                 id=p.id, name=p.name, address=p.address or "", category=p.category or cat,
                 tags=[p.category or cat], lat=p.lat, lon=p.lon, distance_m=float(p.distance_m or 0),
-                rating=float(p.rating or 4.5), hours="", cover=p.cover_uri or "",
+                rating=float(p.rating or 0.0), hours="", cover=p.cover_uri or "",
                 tax_rate="0.05" if menu.currency == "INR" else "0.08", prep_minutes=8,
                 currency=menu.currency)
             self._live[p.id] = (view, menu)
@@ -329,9 +329,11 @@ class Commerce:
             return {"results": [], "note": note}, None, None
         self._sync()
         res = [{"place_id": p.id, "name": p.name, "category": p.category, "distance": self._dist(p.distance_m),
-                "rating": p.rating, "hours": p.hours, "address": p.address,
+                "rating": p.rating or None, "hours": p.hours, "address": p.address,
                 **({"minutes": self._minutes[p.id]} if p.id in self._minutes else {})} for p in places]
-        return {"results": res}, self.places_card(places), None
+        return {"results": res, "source": "live" if live is not None else "demo catalog",
+                "availability": "Opening hours unverified. Say so. Ask for a distance or travel-time limit "
+                                "before widening the search. Never claim open now."}, self.places_card(places), None
 
     async def t_open(self, place_id: str = "", section: str = "", **_):
         await self.shop.load()

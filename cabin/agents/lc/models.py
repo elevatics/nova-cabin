@@ -102,7 +102,7 @@ def redacting(cls):
     return Redacting
 
 
-_TRT_LANES = {"research": "bg_bot", "subagent": "bg_bot", "worker": "bg_bot", "vision": "omni_interactive"}
+_TRT_LANES = {"writer": "bg_bot", "verifier": "bg_bot", "research": "bg_bot", "subagent": "bg_bot", "worker": "bg_bot", "vision": "omni_interactive"}
 _TRT_ROLE_MODELS = {"vision": "vlm", "decision": "router"}
 
 
@@ -121,7 +121,7 @@ def _trt_temperature(conf: dict) -> float:
     return float(conf["temperature"]) if conf.get("temperature") else 0.0
 
 
-def _trt_chat_model(cfg: Settings, conf: dict, role: Role):
+def _trt_chat_model(cfg: Settings, conf: dict, role: Role, *, background: bool = False):
     from langchain_openai import ChatOpenAI
 
     from ...trt_broker.openai_transport import (
@@ -130,11 +130,13 @@ def _trt_chat_model(cfg: Settings, conf: dict, role: Role):
         shared_trt_http_client,
     )
 
-    lane = lane_for_role(role)
+    lane = "bg_bot" if background else lane_for_role(role)
     return ChatOpenAI(base_url=BASE_URL, api_key="local", model=trt_model_for_role(cfg, role),
                       http_client=shared_trt_http_client(conf["socket"], lane),
                       http_async_client=shared_trt_async_http_client(conf["socket"], lane),
-                      temperature=_trt_temperature(conf), timeout=30, max_retries=0)
+                      temperature=_trt_temperature(conf),
+                      timeout=cfg.num("RESEARCH_SYNTH_TIMEOUT_S", 90) if lane == "bg_bot" else 30,
+                      max_retries=0)
 
 
 _DEEP_ROLES = frozenset({"coordinator", "subagent", "research"})
@@ -228,7 +230,7 @@ def embeddings_model(cfg: Settings):
     return OllamaEmbeddings(**kwargs)
 
 
-def chat_model(cfg: Settings, role: Role):
+def chat_model(cfg: Settings, role: Role, *, background: bool = False):
     """The model for ``role``, or None when no provider is configured (or no fallback model is set)."""
     conf = cfg.llm()
     if conf is None:
@@ -257,7 +259,7 @@ def chat_model(cfg: Settings, role: Role):
     else:
         effort = cfg.get("RESEARCH_REASONING_EFFORT") or conf.get("reasoning_effort") or None
     if conf.get("provider") == "trt_edgellm":
-        return _trt_chat_model(cfg, conf, role)
+        return _trt_chat_model(cfg, conf, role, background=background)
     sort_mode = (cfg.get("OPENROUTER_PROVIDER_SORT", "latency") or "").strip().lower()
     if conf.get("provider") == "openrouter":
         try:

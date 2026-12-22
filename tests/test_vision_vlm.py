@@ -4,14 +4,17 @@ from __future__ import annotations
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from cabin.events import EventBus
 from cabin.guard.classes import tool_class
+from cabin.trt_broker import openai_transport
+from cabin.trt_broker.client import TrtError
 from cabin.vision import plugin as vision_plugin
-from cabin.vision.vlm import MAX_ANSWER_CHARS, HailoVlm, resolve_vlm_hef
+from cabin.vision.vlm import MAX_ANSWER_CHARS, HailoVlm, TrtVlm, resolve_vlm_hef
 
 
 class _FakeWorker:
@@ -32,6 +35,61 @@ class _FakeWorker:
 
 def _frame() -> np.ndarray:
     return np.zeros((48, 64, 3), dtype=np.uint8)
+
+
+def test_trt_structured_stream(monkeypatch):
+    updates, requests = [], []
+    bus = Mock()
+
+    async def chunks(body, **kwargs):
+        requests.append(body)
+        yield {"choices": [{"delta": {"role": "assistant"}}]}
+        for part in ('<thi', 'nk>{"summary":"hidden"}</think>{"sum', 'mary": "A <th',
+                     'ink>hidden</think>\\', '"bag\\"\\n', r'\ud83d\u', 'de80", "objects": ['):
+            yield {"choices": [{"delta": {"content": part}}]}
+        if body["stream"]:
+            assert updates == ["A", 'A "bag"', 'A "bag" 🚀']
+            bus.publish.assert_not_called()
+        yield {"choices": [{"delta": {"content": '{"label":"bag","confidence":1,"box":[0,0,1,1]}]}'}}]}
+        yield {"choices": []}
+
+    daemon = SimpleNamespace(chat_completions=chunks)
+    monkeypatch.setattr(openai_transport, "shared_trt_client", lambda *_: daemon)
+
+    async def run():
+        vlm = TrtVlm(sock_path="unused", bus=bus)
+        try:
+            result = await vlm.ask_structured_stream(_frame(), "seat_items", on_summary=updates.append)
+            assert vlm.loaded and result["summary"] == updates[-1] == 'A "bag" 🚀'
+            assert len(updates) == 3 and result["objects"][0]["label"] == "bag"
+            bus.publish.assert_called_once_with("vlm.answer", {"question_id": "seat_items", "label": updates[-1]})
+            assert result == await vlm.ask_structured(_frame(), "seat_items")
+            assert requests[0]["stream"] is True
+            assert requests[1] == {**requests[0], "stream": False}
+        finally:
+            await vlm.close()
+
+    asyncio.run(run())
+
+
+def test_trt_structured_stream_failure(monkeypatch):
+    bus = Mock()
+    updates = []
+
+    async def chunks(body, **kwargs):
+        yield {"choices": [{"delta": {"content": '{"summary":"partial'}}]}
+        raise TrtError("engine_error", "failed")
+
+    daemon = SimpleNamespace(chat_completions=chunks)
+    monkeypatch.setattr(openai_transport, "shared_trt_client", lambda *_: daemon)
+    vlm = TrtVlm(sock_path="unused", bus=bus, speed_kmh=lambda: 3)
+    with pytest.raises(ValueError, match="parked"):
+        asyncio.run(vlm.ask_structured_stream(_frame(), "free", free_text="What?", on_summary=updates.append))
+    with pytest.raises(RuntimeError, match="stream failed"):
+        asyncio.run(vlm.ask_structured_stream(_frame(), "seat_items", on_summary=updates.append))
+    assert updates == ["partial"] and not vlm.loaded
+    bus.publish.assert_not_called()
+    asyncio.run(vlm.close())
 
 
 def test_vlm_rejects_unknown_question():

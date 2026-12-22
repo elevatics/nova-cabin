@@ -170,6 +170,13 @@ def vss_rule(clause: str, tools: dict[str, set[str]]) -> ToolCall | None:
             return ToolCall("vss_set_hvac", {"defrost": False})
         if _ON_RE.search(clause) or "front defrost" in clause.lower():
             return ToolCall("vss_set_hvac", {"defrost": True})
+    if "vss_set_aperture" in tools and (_SUNROOF_RE.search(clause) or _WINDOW_RE.search(clause)):
+        from ..vehicle_dispatch import aperture
+        request = aperture(clause)
+        if request and request[1] <= 100:
+            return ToolCall("vss_set_aperture", {"target": request[0], "position": request[1]})
+        if re.search(r"\d|%|\b(?:percent|not|never|half|quarter)\b|n't", clause, re.I):
+            return None
     if _SUNROOF_RE.search(clause) and "vss_set_aperture" in tools:
         if _OFF_RE.search(clause):
             return ToolCall("vss_set_aperture", {"target": "sunroof", "position": 0})

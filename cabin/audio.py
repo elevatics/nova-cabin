@@ -36,6 +36,22 @@ except Exception as e:                 # noqa: BLE001
     _SD_ERR = str(e)
 
 
+def guard_loop_callback(loop: asyncio.AbstractEventLoop, fn: Callable) -> Callable:
+    """Drop audio-thread callbacks once the engine loop is closed."""
+
+    def wrapped(*args, **kwargs):
+        if loop.is_closed():
+            return None
+        try:
+            return fn(*args, **kwargs)
+        except RuntimeError:
+            if loop.is_closed():
+                return None
+            raise
+
+    return wrapped
+
+
 def resample(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
     """Band-limited enough for speech; numpy only."""
     if sr_in == sr_out or len(x) == 0:
@@ -663,6 +679,9 @@ class Player:
                 log.exception("position listener failed")
 
     def _cb(self, outdata, frames, _t, _status) -> None:
+        if self._closed:
+            outdata.fill(0)
+            return
         outdata[:, 0] = self._pull(frames)
 
     def _null_loop(self) -> None:
@@ -673,9 +692,12 @@ class Player:
 
     def close(self) -> None:
         self._closed = True
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -701,6 +723,7 @@ class Microphone:
     def __init__(self, on_frame: Callable[[np.ndarray], None], device=None, channel: int | None = None) -> None:
         self.on_frame = on_frame
         self.channel = 0
+        self._closed = False
         self._bad_listeners: set = set()
         self._stream = None
         self._carry = np.zeros(0, np.float32)
@@ -752,6 +775,8 @@ class Microphone:
         return adc + self._clock_off
 
     def _cb(self, indata, frames, time_info, status) -> None:
+        if self._closed:
+            return
         x = resample(indata[:, self.channel], self.sr, MIC_SR)
         t_buf = self._buffer_time(time_info, frames, status)
         start = self._emitted + len(self._carry)           # index of x's first new sample
@@ -791,9 +816,13 @@ class Microphone:
                     log.exception("frame listener failed")
 
     def close(self) -> None:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
+        self._closed = True
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
 
 def to_pcm16(x: np.ndarray) -> bytes:
@@ -852,7 +881,7 @@ def resolve_device(spec: str, *, kind: str = "input"):
     With ``AUDIO_SHARED`` (default on) a PipeWire/pulse-backed device is preferred over the raw
     ``hw:`` entry so other apps can hold the same microphone at the same time.
     """
-    if not spec:
+    if not spec or (kind == "output" and str(spec).strip().lower() in {"system", "default"}):
         return None
     try:
         return int(spec)

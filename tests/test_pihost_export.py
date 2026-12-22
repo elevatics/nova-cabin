@@ -60,6 +60,7 @@ def _profile():
 def _data_env(tmp_path, monkeypatch):
     logs = tmp_path / "data" / "logs"
     logs.mkdir(parents=True)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("NOVA_CABIN_DATA", str(tmp_path / "data"))
     clear_secrets()
     return logs
@@ -80,6 +81,14 @@ def test_hw_stream_exported(tmp_path, monkeypatch):
     (logs / "hw.jsonl").write_text(_line(time.time(), "cpu") + "\n")
     out, _ = cli.export_debug_bundle(tmp_path / "o.zip", env_file=tmp_path / ".env", run_doctor=False)
     assert "logs/hw.jsonl" in zipfile.ZipFile(out).namelist()
+
+
+def test_explicit_model_home_routes_model_inventory(tmp_path, monkeypatch):
+    model_home = tmp_path / "shared-models"
+    monkeypatch.setenv("NOVA_MODEL_HOME", str(model_home))
+    paths = cli._paths(tmp_path / ".env")
+    assert paths["nova_models"] == model_home
+    assert paths["driveos_models"] == model_home / "drive-os"
 
 
 def test_clock_offset():
@@ -107,7 +116,7 @@ def test_pi_bundle_extracted_under_pi(tmp_path):
     cmds = [c for c, _ in remote.calls]
     export_cmd = next(c for c in cmds if "logs --export" in c)
     assert "--no-pi --no-doctor --last 200" in export_cmd
-    assert "NOVA_CABIN_DATA=" in export_cmd and "/nova-cabin/.venv/bin/nova" in export_cmd
+    assert "NOVA_CABIN_DATA=" not in export_cmd and "/.nova/nova-cabin/.venv/bin/nova" in export_cmd
     assert cmds.index(next(c for c in cmds if c.startswith("rm -f"))) > cmds.index(export_cmd)
     assert set(bundle.link) >= {"offset_s", "rtt_s", "ssh_target", "url", "cert_sha256", "paired_at"}
     timeouts = dict(remote.calls)
@@ -233,6 +242,53 @@ def test_hub_rescrubs_pi_text(tmp_path, monkeypatch):
     zf = zipfile.ZipFile(out)
     assert secret not in zf.read("pi/journal.txt").decode()
     assert json.loads(zf.read("diagnostics/link.json"))["offset_s"] == 0.1
+
+
+def test_setup_export_contains_full_redacted_setup_log(tmp_path, monkeypatch):
+    _data_env(tmp_path, monkeypatch)
+    logs = cli._paths(tmp_path / ".env")["logs"]
+    source = logs / "setup-20261222-120000.log"
+    source.write_text("step 1 started\nfailed with sk-or-v1-" + "a" * 40 + "\nstep 2 done\n")
+    out, _ = cli.export_debug_bundle(tmp_path / "setup.zip", env_file=tmp_path / ".env",
+                                     run_doctor=False,
+                                     thor_setup_files={"setup-20261222-120001.log": b"thor secret scrub\n"},
+                                     include_setup=True)
+    with zipfile.ZipFile(out) as zf:
+        member = "logs/setup/" + source.name
+        content = zf.read(member).decode()
+        assert "thor/setup/setup-20261222-120001.log" in zf.namelist()
+        thor_content = zf.read("thor/setup/setup-20261222-120001.log").decode()
+    assert "step 1 started" in content and "step 2 done" in content
+    assert "sk-or-v1-" not in content
+    assert "thor secret scrub" in thor_content
+
+
+def test_collect_thor_setup_part_uses_configured_alias_and_scrubs_on_export(tmp_path, monkeypatch):
+    _data_env(tmp_path, monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text("THOR_SSH_TARGET=thor-test\n")
+
+    class FakeRemote:
+        def __init__(self, target):
+            assert target == "thor-test"
+
+        def run(self, command, *, timeout=60):
+            if command.startswith("printf %s"):
+                return Result(0, "/home/test\n", "")
+            return Result(0, "/home/test/.nova/logs/setup-20261222-120001.log\t17\n", "")
+
+        def copy_from(self, remote_file, local_path, timeout=120):
+            assert remote_file.endswith("/setup-20261222-120001.log")
+            local_path.write_text("token sk-or-v1-" + "b" * 40 + "\n")
+            return Result(0, "", "")
+
+    monkeypatch.setattr("cabin.pihost.remote.Remote", FakeRemote)
+    args = type("Args", (), {"setup": True, "env": env_file})()
+    files = cli._collect_thor_setup_part(args)
+    out, _ = cli.export_debug_bundle(tmp_path / "thor.zip", env_file=env_file,
+                                     run_doctor=False, thor_setup_files=files, include_setup=True)
+    with zipfile.ZipFile(out) as zf:
+        assert "sk-or-v1-" not in zf.read("thor/setup/setup-20261222-120001.log").decode()
 
 
 def test_day_and_since_conflict():

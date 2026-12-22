@@ -17,6 +17,11 @@ def split_sentences(buf: str) -> tuple[list[str], str]:
     """Return the complete pieces in ``buf`` and the unfinished rest."""
     out: list[str] = []
     pos = 0
+    # Require a spoken boundary. Never split a number, abbreviation or URL.
+    first = re.match(r"^\s*(?:[\w’'-]+\s+){3,5}[\w’'-]+[,;—]\s+", buf)
+    if first:
+        out.append(buf[:first.end()])
+        buf = buf[first.end():]
     while True:
         m = SENT_BOUNDARY.search(buf, pos)
         if not m:

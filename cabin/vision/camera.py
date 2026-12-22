@@ -45,6 +45,7 @@ class Camera:
         self._power_cv = threading.Condition()
         self._power_busy = False
         self._power_thread: threading.Thread | None = None
+        self._power_ok = True
         self._fetch_lock = threading.Lock()   # a frame GET in flight; the stop POST waits for it
         self._remote = False
         self.ok = False
@@ -109,6 +110,10 @@ class Camera:
             timeout=POWER_TIMEOUT_S,
         )
         resp.raise_for_status()
+        if action == "stop":
+            body = resp.json()
+            if not isinstance(body, dict) or body.get("active") is not False:
+                raise RuntimeError("camera stop was not acknowledged")
 
     def _run_power(self, action: str) -> None:
         attempts = POWER_ATTEMPTS if action == "stop" else 1
@@ -119,8 +124,10 @@ class Camera:
                         self._post_power(action)
                 else:
                     self._post_power(action)
+                self._power_ok = True
                 return
             except Exception as exc:  # noqa: BLE001
+                self._power_ok = False
                 log.warning("remote camera %s failed (%d/%d): %s", action, n + 1, attempts, exc)
                 if n + 1 < attempts:
                     time.sleep(POWER_RETRY_DELAY_S)
@@ -149,10 +156,11 @@ class Camera:
                 self._power_thread = threading.Thread(target=self._power_worker, name="camera-power", daemon=True)
                 self._power_thread.start()
 
-    def flush_remote_power(self, timeout: float = 5.0) -> None:
-        """Wait until queued power requests have completed."""
+    def flush_remote_power(self, timeout: float = 5.0) -> bool:
+        """Wait until queued power requests have completed. False if a stop was not acknowledged."""
         with self._power_cv:
-            self._power_cv.wait_for(lambda: self._power_thread is None, timeout=timeout)
+            idle = self._power_cv.wait_for(lambda: self._power_thread is None, timeout=timeout)
+        return bool(idle) and self._power_ok
 
     def start(self) -> None:
         with self._life:

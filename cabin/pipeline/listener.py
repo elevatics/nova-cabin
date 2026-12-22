@@ -502,6 +502,8 @@ def build_listener(settings: Settings, engine: ListenerEngine, *,
                                                            on_dropped=hint_tap.release if hint_tap else None)
         gate = EchoGate(accepting=getattr(engine, "accepting_turns", None),
                         sensitivity=settings.num("VAD_SENSITIVITY", 0.6))
+        if settings.flag("DRIVER_BARGE_GATE", False) and settings.get("TALK_MODE") != "ptt":
+            gate.enable_direction(settings)
         pipeline = Pipeline([source, *front.before_stt, gate, *([hint_tap] if hint_tap else []), *front.pre_stt_enhance, stt, *front.after_stt, bridge])
         params = PipelineParams(audio_in_sample_rate=SAMPLE_RATE, enable_metrics=False, enable_heartbeats=True,
                                 heartbeats_period_secs=HEARTBEAT_PERIOD_S, heartbeats_monitor_secs=HEARTBEAT_MONITOR_S)

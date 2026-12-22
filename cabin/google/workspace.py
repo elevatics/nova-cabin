@@ -268,14 +268,15 @@ class Workspace:
             args["bcc"] = bcc_list
         if reply_to_message_id:
             args["replyToMessageId"] = str(reply_to_message_id).strip()
-        detail_parts = ["Gmail draft (not sent)"]
+        detail_parts = ["Gmail reply draft (not sent)" if reply_to_message_id else "Gmail draft (not sent)"]
         if cc_list:
             detail_parts.append(f"CC: {', '.join(cc_list)}")
         if bcc_list:
             detail_parts.append(f"BCC: {', '.join(bcc_list)}")
-        card = {"action": "draft_email", "target": ", ".join(recipients), "title": subject, "details": " · ".join(detail_parts)}
+        card = {"action": "draft_email", "reply": bool(reply_to_message_id), "target": ", ".join(recipients), "title": subject, "details": " · ".join(detail_parts)}
         out = payload(await gated_call(self.mcp, self.gate, pid, "gmail", "create_draft", args, card, broker=broker))
-        return {"id": out.get("id", ""), "url": out.get("viewUrl", "")}
+        return {"id": out.get("id", ""), "url": out.get("viewUrl", ""),
+                **({"thread_id": out.get("threadId")} if reply_to_message_id else {})}
 
     async def create_event(self, pid: str, summary: str, start: str, end: str, tz: str = "Asia/Kolkata",
                            attendees: list[str] | None = None, description: str | None = None) -> dict:

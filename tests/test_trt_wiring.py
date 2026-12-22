@@ -322,3 +322,15 @@ async def test_every_trt_consumer_sends_greedy_temperature_when_unset(fake_daemo
         await fake_daemon.close()
     assert [b.get("temperature") for b in fake_daemon.main.bodies] == [0.0, 0.0, 0.0]
     assert fake_daemon.vlm.bodies[0].get("temperature") == 0.0
+
+
+def test_research_planning_uses_background_client_only(fake_daemon):
+    from types import SimpleNamespace
+    from cabin.agents.lc.pipeline import ResearchPipeline
+
+    cfg = fake_daemon.settings()
+    research = ResearchPipeline(SimpleNamespace(cfg=cfg), gate=object())._model("planner")
+    voice = chat_model(cfg, "planner")
+    assert research.http_async_client is shared_trt_async_http_client(fake_daemon.sock, "bg_bot")
+    assert voice.http_async_client is shared_trt_async_http_client(fake_daemon.sock, "voice_rt")
+    assert research.request_timeout == 90

@@ -112,6 +112,13 @@ def build_vad_analyzer(settings: Settings) -> VADAnalyzer:
     license_key = settings.get("AIC_SDK_LICENSE")
     model_dir = Path(settings.get("AIC_MODEL_DIR") or DEFAULT_MODEL_DIR).expanduser()
     aic_model = settings.get("AIC_VAD_MODEL") or AIC_VAD_MODEL_ID
+    if engine == "issen":
+        try:
+            from .vad import IssenAnalyzer
+            return IssenAnalyzer(Path(settings.get("ISSEN_MODEL") or model_dir / "issen-vad.onnx").expanduser(), params)
+        except Exception as exc:
+            log.warning("Optional VAD unavailable (%s), using auto", type(exc).__name__)
+            engine = "auto"
     if engine == "aic":
         if not license_key:
             raise ValueError("VAD_ENGINE=aic needs AIC_SDK_LICENSE")
@@ -155,7 +162,19 @@ def build_frontend(
     model_dir = Path(settings.get("AIC_MODEL_DIR") or DEFAULT_MODEL_DIR).expanduser()
     enhance_model = _resolve_aic_enhance_model(settings)
     level = _enhancement_level(settings, enhance_model)
-    if license_key and enhance_model:
+    if settings.get("ENHANCE_ENGINE", "auto").lower() == "df3":
+        try:
+            from deepfilter_stream import DeepFilterModel
+            from .enhance import StreamingFilter
+            assets = settings.get("DEEPFILTER_STREAM_MODEL_DIR")
+            if assets:
+                os.environ.setdefault("DEEPFILTER_STREAM_MODEL_DIR", str(Path(assets).expanduser().resolve()))
+            model = DeepFilterModel(providers=["CPUExecutionProvider"], intra_op_num_threads=1, inter_op_num_threads=1)
+            front.pre_stt_enhance.append(AICEnhanceProcessor(
+                license_key="", filter_factory=lambda **kw: StreamingFilter(model)))
+        except Exception as exc:
+            log.warning("Optional denoiser unavailable (%s), using default", type(exc).__name__)
+    if not front.pre_stt_enhance and license_key and enhance_model:
         front.pre_stt_enhance.append(
             AICEnhanceProcessor(
                 license_key=license_key,

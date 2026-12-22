@@ -85,6 +85,35 @@ def _clip_text(text: str, keep: int) -> str | None:
     """The digest of an over-long text, or None when it is short enough or already a digest."""
     if len(text) <= keep or _CLIPPED.search(text):
         return None
+    if keep >= 256 and text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict):
+            # Preserve decisions even when they follow a large payload.
+            digest = {"truncated": True}
+            def encode():
+                return json.dumps(digest, ensure_ascii=False, separators=(",", ":"))
+            for key in ("ok", "blocked", "stale", "flagged", "error", "service", "action",
+                        "value", "count", "simulated", "parked", "as_of"):
+                if key in obj:
+                    digest[key] = obj[key]
+                    if len(encode()) > keep // 2:
+                        del digest[key]
+            digest["partial"] = ""
+            room = keep - len(encode())
+            while room > 0:
+                head = text[:room]
+                if head.rfind("<<untrusted") > head.rfind("<<end>>"):
+                    head += "<<end>>"
+                digest["partial"] = head + f"[…{len(text) - room} {TOOL_CLIP_MARKER}"
+                result = encode()
+                if len(result) <= keep:
+                    return result
+                room -= len(result) - keep
+            del digest["partial"]
+            return encode()
     return f"{text[:keep]}\n[…{len(text) - keep} {TOOL_CLIP_MARKER}"
 
 

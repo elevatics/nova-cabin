@@ -71,9 +71,27 @@ def parse_scene_answer(raw: str) -> tuple[str, list[dict]]:
     try:
         data = json.loads(_FENCE.sub("", text))
     except (ValueError, TypeError):
-        return text, []
+        if not text.startswith(("{", "[", "```")):
+            return text, []
+        # A token limit can cut the final detection short. Decode only complete records.
+        raw = _FENCE.sub("", text)
+        start = re.match(r'\s*\{\s*(?:"summary"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"objects"\s*:\s*\[\s*', raw)
+        records = []
+        if start:
+            rest = raw[start.end():]
+            while rest.startswith("{") and len(records) < MAX_OBJECTS:
+                try:
+                    item, end = json.JSONDecoder().raw_decode(rest)
+                except ValueError:
+                    break
+                records.append(item)
+                rest = rest[end:].lstrip()
+                if not rest.startswith(","):
+                    break
+                rest = rest[1:].lstrip()
+        data = {"objects": records}
     if not isinstance(data, dict):
-        return text, []
+        return "", []
     summary = " ".join(str(data.get("summary") or "").split())
     items = data.get("objects")
     objects: list[dict] = []

@@ -83,6 +83,24 @@ def _last_user(messages: list[dict]) -> int:
     return next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), -1)
 
 
+def compact_snapshots(messages: list[dict], budget: int = 6000) -> int:
+    """Rebase in batches so ordinary follow-ups still share the cached prefix."""
+    changes = []
+    saved = 0
+    for i in range(_last_user(messages)):
+        row = messages[i]
+        content = row.get("content")
+        if row.get("role") == "user" and has_live_context(content):
+            clean = strip_live_context(content)
+            saved += len(str(content)) - len(str(clean))
+            changes.append((i, {**row, "content": clean}))
+    if saved < budget:
+        return 0
+    for i, row in changes:
+        messages[i] = row
+    return saved
+
+
 def attach_live_context(messages: list[dict], live: str) -> list[dict]:
     """A new list whose last user message carries the live block; the inputs are not changed.
 
@@ -109,6 +127,7 @@ def seal_live_context(messages: list[dict], live: str) -> bool:
     if i < 0:
         messages.append({"role": "user", "content": _block(live)})
     elif not has_live_context(messages[i].get("content")):
+        compact_snapshots(messages)
         messages[i]["content"] = _with_block(messages[i].get("content"), live)
     else:
         return False
@@ -147,3 +166,35 @@ def stable_tool_order(schemas: list[dict]) -> list[dict]:
         name = (schema.get("function") or {}).get("name", "")
         seen.setdefault(name, schema)
     return [seen[name] for name in sorted(seen)]
+
+
+def prepare_trt_request(body: dict) -> dict:
+    """Canonicalize the private wire copy. Preserve tool constraints and full stored history."""
+    import json
+    messages = list(body.get("messages") or [])
+    # Keep cancellation metadata in local history only.
+    marker = "(interrupted by the driver)"
+    for i, msg in enumerate(messages):
+        if (isinstance(msg, dict) and msg.get("role") == "assistant"
+                and isinstance(msg.get("content"), str) and msg["content"].endswith(marker)):
+            text = msg["content"].removesuffix(marker).removesuffix("…").rstrip()
+            messages[i] = {**msg, "content": text}
+            body = {**body, "messages": messages}
+    if not messages or not any(m.get("role") == "user" and has_live_context(m.get("content"))
+                               for m in messages if isinstance(m, dict)):
+        return body
+    compact_snapshots(messages, budget=1)
+    tools = body.get("tools")
+    if not tools:
+        return {**body, "messages": messages}
+    ordered = stable_tool_order(tools)
+    if len(ordered) != len(tools):
+        return {**body, "messages": messages}
+    # Sort nested schema keys too. The model template walks properties in insertion order.
+    ordered = json.loads(json.dumps(ordered, sort_keys=True, ensure_ascii=False))
+    for tool in ordered:
+        fn = tool.get("function", {})
+        if isinstance(fn.get("description"), str):
+            fn["description"] = " ".join(fn["description"].split())
+    rest = {k: v for k, v in body.items() if k not in ("messages", "tools")}
+    return {"tools": ordered, "messages": messages, **rest}

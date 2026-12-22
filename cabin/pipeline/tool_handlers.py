@@ -151,6 +151,12 @@ class CabinToolRunner:
         finally:
             if turn.speaker is not None and turn.speaker.interrupts != epoch:
                 quiet = True                                         # the driver cut this turn off
+        if (not quiet and not getattr(turn, "compound", True) and not turn.speaking
+                and len(turn.rounds) == 1 and len(turn.rounds[0]) == 1):
+            from ..brain.confirm import confirmation
+            text = next((m.get("content") for m in reversed(e.messages) if m.get("role") == "user"), "")
+            from ..prompt_prefix import strip_live_context
+            turn.llm.quick_reply = confirmation(name, args, result, strip_live_context(text) if isinstance(text, str) else "")
         return json.loads(tool_result_json(result)), quiet
 
     async def _announce(self, name: str) -> None:

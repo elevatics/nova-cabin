@@ -108,6 +108,15 @@ class DriverSheet:
         item = next((p for p in self.profiles.all() if p["id"] == profile_id), None) if self.profiles else None
         return self._face_lookup(item["face_id"]) if item and item.get("face_id") else None
 
+    def greeting_name(self, uid: str) -> str:
+        """Resolve a unique enrollment locally, without linking an account."""
+        from driveos.biometrics.f455 import FaceUserMap
+        users = FaceUserMap(biometrics_config(self.home).home)
+        matches = [p for p in users.profiles() if users.get(p["id"]) == uid]
+        if len(matches) != 1 or matches[0].get("role") != "driver":
+            return ""
+        return str(matches[0].get("name") or "").strip()
+
     def _face_lookup_default(self, face_id: str) -> str | None:
         """The camera user id enrolled under this face-tab profile, or None."""
         from driveos.biometrics.f455 import FaceUserMap

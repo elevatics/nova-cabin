@@ -72,6 +72,9 @@ class ChatClient:
 
         On the TRT daemon it runs on the background lane, so it never holds up a voice request."""
         wire = shared_trt_async_http_client(self._sock, "bg_bot") if self.provider == "trt_edgellm" else self._wire
+        if self.provider == "trt_edgellm":
+            from .prompt_prefix import attach_live_context
+            messages = attach_live_context([*messages, {"role": "user", "content": "Ready?"}], "Warmup")
         body: dict = {"model": self.model, "messages": messages, "stream": False, "max_tokens": 1}
         if tools:
             body["tools"] = tools

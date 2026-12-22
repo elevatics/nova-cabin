@@ -231,7 +231,7 @@ def make_research_tools(engine, search: SearchClient, vision=None, delegate: boo
                                        news=news or any(w in low for w in _NEWS_WORDS))
             if not hits:
                 return NO_RESULTS
-            out = _dump([{"url": h.url, "title": h.title[:200], "snippet": h.content[:400], "date": h.date}
+            out = _dump([{"url": h.url, "title": h.title[:200], "snippet": h.content[:1000 if getattr(search, "full", False) else 400], "date": h.date}
                          for h in hits], query)
             return _seen(runtime, out, *(h.url for h in hits))
         except Exception as e:  # noqa: BLE001 - tools report, never raise

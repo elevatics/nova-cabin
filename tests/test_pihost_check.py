@@ -78,9 +78,11 @@ def _client(seen, frame=5000, gps_ok=True):
 
 
 def test_check_live_fingerprint_mismatch_fails(tmp_path):
-    out = check.check_live(_profile(), secret=SECRET, bundle=tmp_path / "b.crt", client=_client([]),
+    seen = []
+    out = check.check_live(_profile(), secret=SECRET, bundle=tmp_path / "b.crt", client=_client(seen),
                            fetch_cert=lambda h, p: ("pem", "CC:DD"))
     assert find(out, "certificate").status == "fail"
+    assert not seen
 
 
 def test_check_live_frame_not_written(tmp_path, monkeypatch):
@@ -248,3 +250,12 @@ def test_setup_refuses_other_home(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     assert cli.main(["setup", "pi.example", "--home", "/srv/nova"], env_file=tmp_path / ".env") == 2
     assert "only ~/.nova is supported for now" in capsys.readouterr().out
+
+
+def test_setup_checks_skip_frame_request(tmp_path):
+    seen = []
+    out = check.check_live(_profile(), secret=SECRET, bundle=tmp_path / "b.crt",
+                           client=_client(seen), capture_frame=False,
+                           fetch_cert=lambda h, p: ("pem", "aa:bb"))
+    assert find(out, "certificate").status == "ok"
+    assert seen and "/api/camera/frame" not in dict(seen)

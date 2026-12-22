@@ -84,7 +84,13 @@ def install(engine) -> None:
         camera = Camera()
     camera.start()
     engine.camera = camera
-    tracker = HailoFaceTracker(detector_factory(engine.cfg.get("FACE_TRACKER", "") or None))
+    mode = engine.cfg.get("FACE_TRACKER", "")
+    factory = detector_factory(mode or None)
+    url = engine.cfg.get("SCRFD_URL", "")
+    if url and mode.lower() in ("", "auto", "onnx"):
+        from .remote_scrfd import RemoteDetector
+        factory = lambda: RemoteDetector(url)
+    tracker = HailoFaceTracker(factory)
     engine.face_tracker = tracker
 
     events = getattr(engine, "events", None)
@@ -204,8 +210,11 @@ def install(engine) -> None:
             await vlm.close()
         finally:
             try:
+                camera.muted = True
                 camera.stop()
-                await asyncio.to_thread(camera.flush_remote_power, 2.0)
+                # Allow an in-flight frame fetch and all three stop attempts to finish.
+                if await asyncio.to_thread(camera.flush_remote_power, 8.0) is False:
+                    log.warning("remote camera stop not acknowledged during shutdown")
             finally:
                 await tracker.stop()
 

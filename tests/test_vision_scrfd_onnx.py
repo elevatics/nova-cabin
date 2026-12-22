@@ -75,3 +75,18 @@ def test_real_model_runs_and_finds_nothing_in_a_blank_frame():
     det = ScrfdOnnx()
     assert det.detect(np.full((720, 1280, 3), 90, np.uint8)) == []
     det.close()
+
+
+def test_shared_model_store_and_explicit_overrides(tmp_path, monkeypatch):
+    monkeypatch.delenv("FACE_MODEL", raising=False)
+    monkeypatch.delenv("NOVA_MODEL_HOME", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("NOVA_HOME", str(tmp_path))
+    shared = tmp_path / "models" / "scrfd_2.5g_kps.onnx"
+    shared.parent.mkdir()
+    shared.touch()
+    assert model_path() == shared
+    monkeypatch.setenv("NOVA_MODEL_HOME", str(tmp_path / "custom"))
+    assert model_path() == tmp_path / "custom" / shared.name
+    monkeypatch.setenv("FACE_MODEL", str(tmp_path / "explicit.onnx"))
+    assert model_path() == tmp_path / "explicit.onnx"

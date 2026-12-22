@@ -7,17 +7,46 @@ Item {
     readonly property var panel: assistant.vehiclePanel || ({})
     readonly property var tires: panel.tirePsi || ({})
     readonly property bool driving: assistant.isDriving
+    property int lastPreview: -1
+    function preview() {
+        if (!panel.open) dismiss.stop()
+        else if (panel.preview && panel.previewId !== lastPreview) {
+            lastPreview = panel.previewId
+            dismiss.restart()
+        } else if (!panel.preview) dismiss.stop()
+    }
+    Component.onCompleted: preview()
+    onPanelChanged: if (dismiss) preview()
+    Timer {
+        id: dismiss
+        interval: 2000
+        onTriggered: if (root.panel.open && root.panel.preview && root.panel.previewId === root.lastPreview) {
+            if (!root.driving) assistant.closeLocationMap()
+            assistant.actionTriggered("vss_panel_toggle", {open: false, previewId: root.lastPreview})
+        }
+    }
+    TapHandler { onPressedChanged: if (pressed) dismiss.stop() }
+
+    Loader {
+        anchors.fill: parent
+        active: !root.driving
+        sourceComponent: Component {
+            VehicleDomains { panel: root.panel }
+        }
+    }
 
     Rectangle {
+        visible: root.driving
         anchors.fill: parent
         color: Qt.rgba(0.02, 0.04, 0.09, 0.72)
         MouseArea { anchors.fill: parent; onClicked: assistant.toggleVehiclePanel() }
     }
 
     GlassPanel {
+        visible: root.driving
         anchors.centerIn: parent
         width: Math.min(parent.width - 80, 1280)
-        height: root.driving ? 320 : 540
+        height: 320
         topTint: Qt.rgba(0.14, 0.20, 0.44, 0.90)
         bottomTint: Qt.rgba(0.06, 0.09, 0.22, 0.94)
 
@@ -63,9 +92,9 @@ Item {
                     width: 280; height: 150; radius: Theme.radiusInset
                     Column {
                         anchors.centerIn: parent; spacing: 8
-                        Text { text: "Battery & Range"; font.family: Theme.family; font.pixelSize: 18; color: Theme.textDim }
+                        Text { text: root.panel.fuelPct !== undefined ? "Fuel & Range" : "Battery & Range"; font.family: Theme.family; font.pixelSize: 18; color: Theme.textDim }
                         Text {
-                            text: Math.round(root.panel.batteryPct || 0) + "% · " + Math.round(root.panel.rangeKm || 0) + " km"
+                            text: Math.round(root.panel.fuelPct ?? root.panel.batteryPct ?? 0) + "% · " + Math.round(root.panel.fuelRangeKm ?? root.panel.rangeKm ?? 0) + " km"
                             font.family: Theme.familyDisplay; font.pixelSize: 30; color: Theme.ok
                         }
                     }
@@ -107,31 +136,6 @@ Item {
                 }
             }
 
-            Row {
-                visible: !root.driving
-                anchors.bottom: parent.bottom; anchors.left: parent.left
-                spacing: 20
-                PillButton {
-                    primary: Boolean(root.panel.defrost)
-                    text: root.panel.defrost ? "Defrost On" : "Defrost"
-                    onClicked: assistant.vssAction("defrost", { "value": !root.panel.defrost })
-                }
-                PillButton {
-                    primary: (root.panel.sunroofPct || 0) > 0
-                    text: (root.panel.sunroofPct || 0) > 0 ? "Close Sunroof" : "Vent Sunroof"
-                    onClicked: assistant.vssAction("sunroof", { "position": (root.panel.sunroofPct || 0) > 0 ? 0 : 20 })
-                }
-                PillButton {
-                    primary: Boolean(root.panel.lowBeam)
-                    text: root.panel.lowBeam ? "Low Beam On" : "Low Beam Off"
-                    onClicked: assistant.vssAction("low_beam", { "value": !root.panel.lowBeam })
-                }
-                PillButton {
-                    primary: Boolean(root.panel.hazard)
-                    text: root.panel.hazard ? "Hazard On" : "Hazard"
-                    onClicked: assistant.vssAction("hazard", { "value": !root.panel.hazard })
-                }
-            }
         }
     }
 }

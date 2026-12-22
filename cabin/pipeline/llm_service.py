@@ -46,6 +46,7 @@ from ..config import Settings
 from ..guard import bypass_pii_for_endpoint, get_redactor, pii_enabled
 from ..prompt_prefix import attach_live_context, canonical_tool_turns, hint_note, seal_live_context
 from ..think_filter import ThinkStripper
+from ..reply_filter import ReplyFilter
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import shared_trt_async_http_client
 
@@ -199,6 +200,7 @@ class CabinLLMMixin:
         self.deadline_hit = False
         self.tools_ran: Callable[[], bool] | None = None
         self._round_called = False
+        self._replies = ReplyFilter()
         self._restore_text = None
         self._think_stripper = None
         super().__init__(*args, **kwargs)
@@ -265,6 +267,7 @@ class CabinLLMMixin:
     async def push_frame(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if isinstance(frame, LLMFullResponseStartFrame):
             self._round_called = False
+            self._replies = ReplyFilter()
             frame.after_tools = bool(self.tools_ran()) if self.tools_ran is not None else False
             self._think_stripper = ThinkStripper() if self._strip_think else None
             self._restore_text = None if self._bypass_pii else get_redactor().stream_restorer()
@@ -282,7 +285,9 @@ class CabinLLMMixin:
                 text = self._restore_text(text)
                 if not text:
                     return
-            frame.text = text
+            frame.text = self._replies.feed(text)
+            if not frame.text:
+                return
         elif isinstance(frame, LLMFullResponseEndFrame):
             tail = self._think_stripper.flush() if self._think_stripper is not None else ""
             self._think_stripper = None
@@ -290,6 +295,7 @@ class CabinLLMMixin:
                 if self._restore_text is not None:
                     tail = (self._restore_text(tail) if tail else "") + self._restore_text.flush()
                 self._restore_text = None
+            tail = self._replies.feed(tail) + self._replies.finish(self._round_called)
             if tail:
                 await super().push_frame(LLMTextFrame(text=tail), direction)
             frame.had_tool_calls = self._round_called
@@ -297,6 +303,13 @@ class CabinLLMMixin:
         await super().push_frame(frame, direction)
 
     async def get_chat_completions(self, context):
+        if self.inference_count == 1 and getattr(self, "quick_reply", ""):
+            from openai.types.chat import ChatCompletionChunk
+            line, self.quick_reply = self.quick_reply, ""
+            async def reply():
+                yield ChatCompletionChunk(id="confirmed", model="local", created=0,
+                    object="chat.completion.chunk", choices=[dict(index=0, delta=dict(content=line), finish_reason="stop")])
+            return _NormalisedStream(reply())
         self.inference_count += 1
         self._served_reported = False
         if self._live_factory is not None:

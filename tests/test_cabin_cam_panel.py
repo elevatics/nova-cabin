@@ -1,6 +1,7 @@
 """Camera tab: structured answers through the bridge, and the panel's frame refresh, state and box mapping."""
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import threading
@@ -40,6 +41,54 @@ def _jpeg(w: int, h: int) -> bytes:
 def _feed(w: int, h: int) -> CabinCamFeed:
     jpg = _jpeg(w, h)
     return CabinCamFeed(lambda: FakeCamera(remote=True), lambda: (lambda: jpg, lambda: None), interval_s=0.01)
+
+
+def test_live_scan_streams_without_overlap_and_discards_late_results():
+    gate = threading.Event()
+
+    class Streaming(StructuredVlm):
+        async def ask_structured_stream(self, frame, question_id, *, free_text, on_summary):
+            assert frame.shape == (48, 64, 3)
+            on_summary("A bag")
+            await asyncio.to_thread(gate.wait, 2)
+            return {"summary": "A bag on the seat", "objects": BOXES}
+
+    b, spawned, loop = _bridge(Streaming(), feed=_feed(64, 48))
+    try:
+        b.setOpen(True)
+        assert _eventually(lambda: b.frameId() > 0)
+        b.scan()
+        assert _eventually(lambda: b.answer.get("summary") == "A bag")
+        b.scan()
+        assert b.busy and len(spawned) == 1
+        b.setOpen(False)
+        gate.set()
+        assert _eventually(lambda: not b.busy)
+        assert not b.answer and not b.trackedObjects()
+    finally:
+        gate.set()
+        b.setOpen(False)
+        loop.stop()
+
+
+def test_scene_chip_refreshes_until_driving():
+    obj, bridge, vlm, loop, keep = _panel({"camera": True}, vlm=StructuredVlm(), feed=_feed(64, 48))
+    try:
+        bridge.setOpen(True)
+        assert _eventually(lambda: bridge.frameId() > 0)
+        chip = _find(obj, "chip_scene_scan")
+        chip.clicked.emit()
+        assert _eventually(lambda: len(vlm.calls) >= 2 and not bridge.busy)
+        assert chip.property("text") == "Stop Scan"
+        assert _find(obj, "cardSummary").property("text") == "Driver and a bag."
+        keep[1]._d = True
+        keep[1].isDrivingChanged.emit()
+        assert not obj.property("scanning") and not bridge.answer
+        assert not chip.property("enabled")
+    finally:
+        bridge.setOpen(False)
+        _release(obj, keep)
+        loop.stop()
 
 
 def test_structured_answer_carries_boxes_latency_and_timestamp() -> None:
@@ -158,6 +207,10 @@ def test_box_maps_to_the_painted_rect_of_a_letterboxed_frame() -> None:
         assert abs(layer.property("x") - (fw - pw) / 2) <= 1 and abs(layer.property("width") - pw) <= 1
         assert abs(layer.property("y") - (fh - ph) / 2) <= 1
         box = _find(obj, "box_1")                                 # [0.25, 0.25, 0.75, 0.75]
+        chip = _find(obj, "boxChip_1")
+        assert _find(obj, "leader_1").width() > 0
+        assert 0 <= box.x() + chip.x() <= pw - chip.width() + 1
+        assert 0 <= box.y() + chip.y() <= ph - chip.height() + 1
         assert abs(box.property("x") - 0.25 * pw) <= 1 and abs(box.property("y") - 0.25 * ph) <= 1
         assert abs(box.property("width") - 0.5 * pw) <= 1 and abs(box.property("height") - 0.5 * ph) <= 1
     finally:

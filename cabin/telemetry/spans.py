@@ -52,6 +52,15 @@ class TurnSpans:
         rec: dict[str, Any] = {"kind": "turn", "turn_id": self.turn_id, "ts": self.wall_start,
                                "speech_end": self._marks.get("speech_end"),
                                **{f: None for f in _STAGE_FIELD.values()}}
+        # Absolute endpoints survive intervening tools and overlaps. Never invent a model stage.
+        for field, start, end in (
+            ("speech_end_to_stt_final_ms", "speech_end", "stt_done"),
+            ("stt_final_to_llm_first_ms", "stt_done", "first_token"),
+            ("llm_first_to_tts_byte_ms", "first_token", "tts_first_chunk"),
+            ("speech_end_to_audio_ms", "speech_end", "first_audio"),
+        ):
+            a, b = self._marks.get(start), self._marks.get(end)
+            rec[field] = (b - a) * 1000 if a is not None and b is not None and b >= a else None
         if not present:
             return {**rec, "tail_ms": None, "total_ms": None, "ttfa_ms": None}
         origin = prev = self._marks[present[0]]

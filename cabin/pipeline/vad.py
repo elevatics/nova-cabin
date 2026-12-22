@@ -169,3 +169,48 @@ __all__ = [
     "ResettableVAD",
     "SileroOnnxVADAnalyzer",
 ]
+
+
+class IssenAnalyzer(ResettableVAD):
+    """Single-stream quantized model using the upstream CPU wrapper."""
+    def __init__(self, path, params):
+        from issen_vad import IssenVad
+        from driveos.voice.smart_turn import SmartTurnAnalyzer
+        from ..providers.turn import _paths
+        from collections import deque
+        self._audio = deque(maxlen=200)
+        self._turn = SmartTurnAnalyzer(_paths()[1])
+        self._turn.probability(pcm_to_float(bytes(16000)))
+        super().__init__(sample_rate=SAMPLE_RATE, params=params)
+        self.detector = IssenVad(str(path))
+        if self.detector._session.get_providers() != ["CPUExecutionProvider"]:
+            raise ValueError("CPU execution required")
+
+    def num_frames_required(self):
+        return 640
+
+    def voice_confidence(self, buffer):
+        from pipecat.audio.vad.vad_analyzer import VADState
+
+        samples = pcm_to_float(buffer)
+        confidence = float(self.detector.speech_probability(samples))
+        if self._vad_state == VADState.QUIET:
+            self._audio.clear()
+        self._audio.append(samples)
+        # On the sixth quiet hop Smart Turn may shorten, never extend, the endpoint.
+        limit = max(1, round(self._params.stop_secs / .04))
+        self._vad_stop_frames = limit
+        if (limit > 6 and self._vad_stopping_count == 5
+                and confidence < self._params.confidence):
+            import numpy as np
+            try:
+                if self._turn.probability(np.concatenate(self._audio)) > .5:
+                    self._vad_stop_frames = 6
+            except Exception:
+                # Keep the configured endpoint if the optional classifier fails.
+                self._vad_stop_frames = limit
+        return confidence
+
+    def _reset_detector(self):
+        self._audio.clear()
+        self.detector.reset_states()

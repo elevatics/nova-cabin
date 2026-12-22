@@ -302,10 +302,18 @@ def create_app(
     async def _transcribe(kind: str, pcm: bytes, language: str = "en") -> str:
         loop = asyncio.get_running_loop()
 
+        queued = time.monotonic()
+
         def _work() -> str:
+            started = time.monotonic()
             backend = _get_backend(kind)
             backend.lang = (language or "en").split("-")[0]
-            return backend.transcribe_sync(pcm)
+            ready = time.monotonic()
+            text = backend.transcribe_sync(pcm)
+            log.info("stt_queue_ms=%.1f backend_ms=%.1f decode_ms=%.1f pcm_bytes=%d",
+                     (started - queued) * 1000, (ready - started) * 1000,
+                     (time.monotonic() - ready) * 1000, len(pcm))
+            return text
 
         return await loop.run_in_executor(pool, _work)
 
@@ -384,14 +392,16 @@ def create_app(
         stabilizer = PrefixStabilizer()
         last_partial_bytes = 0
         min_partial_step = int(0.4 * BYTES_PER_S)
-        partial_task: asyncio.Task[None] | None = None
+        partial_task: asyncio.Task[str | None] | None = None
+        partial_key = None
 
-        async def _emit_partial(snapshot: bytes, active_kind: str, active_lang: str) -> None:
+        async def _emit_partial(snapshot: bytes, active_kind: str, active_lang: str) -> str | None:
             try:
                 raw_partial = await _transcribe(active_kind, snapshot, language=active_lang)
                 stable = stabilizer.update(raw_partial)
                 if stable:
                     await ws.send_json({"type": "partial", "text": stable, "model": active_kind})
+                return raw_partial
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -423,6 +433,7 @@ def create_app(
                             and (partial_task is None or partial_task.done())
                         ):
                             last_partial_bytes = len(pcm_buf)
+                            partial_key = (last_partial_bytes, kind, language)
                             partial_task = asyncio.create_task(_emit_partial(bytes(pcm_buf), kind, language))
                 elif msg.get("text") is not None:
                     cmd: dict[str, Any] = json.loads(msg["text"])
@@ -438,9 +449,16 @@ def create_app(
                         last_partial_bytes = 0
                         await ws.send_json({"type": "reset_ok"})
                     elif op == "finish":
-                        await _cancel_partial()
                         t0 = time.monotonic()
-                        text = await _transcribe(kind, bytes(pcm_buf), language=language)
+                        # PCM is append-only until reset. Only reuse the full raw
+                        # decode when every byte and the model/language match.
+                        text = None
+                        if partial_task is not None and partial_key == (len(pcm_buf), kind, language):
+                            text = await partial_task
+                        await _cancel_partial()
+                        reused = text is not None
+                        if not reused:
+                            text = await _transcribe(kind, bytes(pcm_buf), language=language)
                         audio_s = round(len(pcm_buf) / BYTES_PER_S, 3)
                         lat_ms = round((time.monotonic() - t0) * 1000.0, 2)
                         pcm_buf.clear()
@@ -451,6 +469,7 @@ def create_app(
                             "text": text,
                             "audio_s": audio_s,
                             "latency_ms": lat_ms,
+                            "full_decode_reused": reused,
                             "model": kind,
                         })
         except WebSocketDisconnect:
@@ -575,10 +594,14 @@ def main(argv: list[str] | None = None) -> int:
         kind = resolve_model_kind(args.default_model)
         backend = _default_stt_backend(kind)
         backend.warm()
+        backend.transcribe_sync(bytes(BYTES_PER_S))
         app.state.backends[kind] = backend
     if args.preload_tts:
         tkind = resolve_tts_model_kind(args.default_tts_model)
-        app.state.tts_backends[tkind] = _default_tts_backend(tkind)
+        synth = _default_tts_backend(tkind)
+        for _ in synth.stream_pcm_chunks("Ready.", voice=None):
+            pass
+        app.state.tts_backends[tkind] = synth
 
     uvicorn.run(app, host=args.host, port=args.port, access_log=False, log_level="info")
     return 0

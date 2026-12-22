@@ -535,7 +535,7 @@ class ResearchPipeline:
         if m is None and role == "verifier":
             m = self._model("writer")
         elif m is None:
-            m = chat_model(self.cfg, role)
+            m = chat_model(self.cfg, role, background=True)
             self._models[role] = m
         return m
 

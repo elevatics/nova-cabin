@@ -274,6 +274,8 @@ def test_real_gws_schemas_contacts_list_cc_bcc_draft_and_daybrief_autodismiss(tm
         res_contacts, card_c, _ = await tools.run("contacts_read", {})
         assert res_contacts["connected"] is True and res_contacts["count"] == 1
         assert card_c["title"] == "Google Contacts"
+        assert card_c["kind"] == "contacts"
+        assert card_c["rows"][0]["label"] == res_contacts["contacts"][0]["name"]
 
         # 3. Draft resolves Contact names for To, CC, and BCC
         res_draft, card_d, _ = await tools.run(

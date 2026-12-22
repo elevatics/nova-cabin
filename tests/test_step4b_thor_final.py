@@ -135,7 +135,12 @@ class _FakeGpsPeripheralProvider:
         }
 
 
-def test_remote_gps_stream_and_feed_updates_vehicle(tmp_path: Path):
+def test_remote_gps_stream_and_feed_updates_vehicle(tmp_path: Path, monkeypatch):
+    # ASGITransport intercepts HTTP only. Keep the fallback test off live sockets.
+    def unavailable(*args, **kwargs):
+        raise ConnectionRefusedError("WebSocket unavailable")
+
+    monkeypatch.setattr("websockets.connect", unavailable)
     app = create_peripheral_app(provider=_FakeGpsPeripheralProvider(), secret=SECRET)
     transport = httpx.ASGITransport(app=app)
 

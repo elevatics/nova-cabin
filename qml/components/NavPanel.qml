@@ -5,6 +5,23 @@ import ".."
 // conversation column while active; the avatar stays.
 GlassPanel {
     id: root
+    function direction(value) {
+        const v = String(value || "").toLowerCase()
+        if (v.indexOf("uturn") >= 0 || v.indexOf("u-turn") >= 0) return 180
+        const angle = v.indexOf("slight") >= 0 ? 45 : v.indexOf("sharp") >= 0 ? 135 : 90
+        if (/\bright\b/.test(v)) return angle
+        if (/\bleft\b/.test(v)) return -angle
+        return 0
+    }
+    function laneLabel(lane) {
+        if (!lane) return ""
+        if (lane.label) return lane.label
+        const signs = lane.active_indication ? [lane.active_indication] : (lane.indications || [])
+        return signs.map(function(sign) {
+            return ({"0":"↑", "45":"↗", "-45":"↖", "90":"→", "-90":"←",
+                     "135":"↘", "-135":"↙", "180":"↶"})[String(direction(sign))]
+        }).join("")
+    }
     property var nav: ({})
     signal closed()
     height: 760
@@ -31,11 +48,12 @@ GlassPanel {
                 color: Qt.rgba(0.04, 0.06, 0.16, 0.84); border.width: 1; border.color: Theme.hairlineHi
                 Rectangle { x: 14; anchors.verticalCenter: parent.verticalCenter; width: 56; height: 56; radius: 16
                             color: Theme.action
-                            Icon { anchors.centerIn: parent; name: "arrow_up"; size: 34; stroke: 2.2; color: "#1A1206" } }
+                            Icon { anchors.centerIn: parent; name: "arrow_up"; rotation: root.direction(root.nav.modifier || root.nav.next_maneuver); size: 34; stroke: 2.2; color: "#1A1206" } }
                 Column {
                     x: 88; anchors.verticalCenter: parent.verticalCenter; spacing: 2
                     Text { id: sub
-                           text: root.nav.road_name ? root.nav.road_name : (root.nav.next_maneuver ? ("To " + (root.nav.name || "")) : "Heading to")
+                           text: (root.nav.turn_distance ? root.nav.turn_distance + "  ·  " : "")
+                                 + (root.nav.road_name || (root.nav.next_maneuver ? "To " + (root.nav.name || "") : "Heading to"))
                            color: Theme.textDim; elide: Text.ElideRight
                            width: Math.min(implicitWidth, map.width - 330)
                            font.family: Theme.family; font.pixelSize: 17 }
@@ -54,13 +72,13 @@ GlassPanel {
                 Repeater {
                     model: root.nav.lanes || []
                     Rectangle {
-                        height: 32; width: 38; radius: 10
+                        height: 38; width: Math.max(44, children[0].implicitWidth + 14); radius: 10
                         color: (modelData && modelData.active) ? Qt.rgba(0.30, 0.54, 1.0, 0.88) : Qt.rgba(0.06, 0.09, 0.18, 0.78)
                         border.width: 1
                         border.color: (modelData && modelData.active) ? "#9BC2FF" : Theme.hairline
                         Text {
                             anchors.centerIn: parent
-                            text: (modelData && modelData.label) ? String(modelData.label) : "↑"
+                            text: root.laneLabel(modelData)
                             color: Theme.text
                             font.family: Theme.family; font.pixelSize: 16; font.weight: Font.DemiBold
                         }
@@ -188,7 +206,7 @@ GlassPanel {
             model: [ { k: "Arrive", v: root.nav.eta || "—" },
                      { k: "Time",   v: root.nav.duration || "—" },
                      { k: "Distance", v: root.nav.distance || "—" },
-                     { k: "Battery at arrival", v: root.nav.arrival || "—" } ]
+                     { k: root.nav.gasoline ? "Fuel at arrival" : "Battery at arrival", v: root.nav.arrival || "—" } ]
             Column {
                 spacing: 2
                 Text { text: modelData.k; color: Theme.textDim; font.family: Theme.family; font.pixelSize: 18 }

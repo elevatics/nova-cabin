@@ -345,3 +345,19 @@ def test_frame_order_started_then_every_result_then_the_next_round():
     assert starts[0] < i_started < min(results) and max(results) < starts[1]
     assert names.index("LLMFullResponseEndFrame") < starts[1] and names.count("SentenceDoneFrame") == 1
     assert names.index("SentenceDoneFrame") > starts[1]                 # the turn closes behind the answer round
+
+
+def test_split_tool_response_never_becomes_a_reply():
+    for kind in ("engine", "pipecat"):
+        rig = make_rig(kind, llm=ScriptedLLM([text("<to"), text("ol_response>"),
+                                               text('{"state":"private"}')]), schemas=[CLOCK])
+        run(rig.turn(ASK))
+        assert said(rig)
+        for value in [said(rig), rig.messages, [v for k, v in rig.events if k == "reply"]]:
+            assert "<to" not in str(value) and "private" not in str(value)
+
+
+def test_empty_engine_response_is_audible():
+    rig = make_rig("engine", llm=ScriptedLLM([text("")]), schemas=[CLOCK])
+    run(rig.turn(ASK))
+    assert said(rig) == ["I didn't get a response. Please try again."]

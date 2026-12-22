@@ -180,6 +180,8 @@ class DriverGateStage:
     def __init__(self, gate: DriverGate, doa: XvfDoa | None = None, mode: str = "auto", *,
                  hold_frames: int = 20, in_speech: Callable[[], bool] | None = None,
                  warmup_frames: int = 25, ring: FrameRing | None = None) -> None:
+        self.strict_playback = False
+        self._qualified = 0
         self.gate = gate
         self.doa = doa
         self.mode = mode
@@ -196,6 +198,7 @@ class DriverGateStage:
             self.doa.close()
 
     def reset(self) -> None:
+        self._qualified = 0
         self._hold = 0
 
     def effective_mode(self) -> str:
@@ -226,6 +229,14 @@ class DriverGateStage:
             ok = doa is not None and self.gate.allow(frame, doa, floor)
         else:
             ok = self._seen <= self._warmup or self.gate.allow(frame, None, floor)
+        if self.strict_playback and ctx.playback_db is not None and ctx.playback_db > -60:
+            good = mode == "doa" and ok and _db(frame) >= max(-52.0, floor + self.gate.near_field_db)
+            self._qualified = self._qualified + len(frame) if good else 0
+            if self._qualified < 4000:
+                self._hold = 0
+                return None
+        else:
+            self._qualified = 0
         if ok:
             self._hold = self.hold_frames
             return frame
@@ -394,6 +405,7 @@ def install_gate(front_end, *, transcribe=None, required=None, doa: XvfDoa | Non
     gate = DriverGate(cfg.num("DRIVER_BEARING_DEG", 0.0), abs(cfg.num("DRIVER_ZONE_DEG", 40.0)),
                       cfg.num("NEAR_FIELD_DB", 18.0))
     gate_stage = DriverGateStage(gate, doa, mode, in_speech=in_speech, ring=ring)
+    gate_stage.strict_playback = cfg.get("DRIVER_BARGE_GATE", "off") == "on"
     for s in stages:
         if isinstance(s, ResidualGateStage) and s._vad is vad:
             s._vad = _GatedVad(gate_stage, vad)

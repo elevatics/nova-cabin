@@ -291,7 +291,7 @@ def _kb(n: int) -> str:
 
 
 def check_live(profile: PiProfile, *, secret: str, bundle: Path, client=None,
-               fetch_cert=fetch_server_cert_pem) -> list[Check]:
+               fetch_cert=fetch_server_cert_pem, capture_frame: bool = True) -> list[Check]:
     import httpx
 
     out: list[Check] = []
@@ -304,6 +304,7 @@ def check_live(profile: PiProfile, *, secret: str, bundle: Path, client=None,
     if served.upper() != (profile.cert_sha256 or "").upper():
         out.append(Check("Live", "certificate", "fail", "the Pi serves a different certificate than the one trusted",
                          "run `nova pi setup` to pair again"))
+        return out
     else:
         out.append(Check("Live", "certificate", "ok", "matches the paired fingerprint"))
     try:
@@ -370,7 +371,8 @@ def check_live(profile: PiProfile, *, secret: str, bundle: Path, client=None,
         def frame_ok(r, ms):
             return Check("Live", "camera frame", "ok", f"{_kb(len(r.content))} in {ms:.0f} ms")
 
-        probe("camera frame", "/api/camera/frame", authed=True, on_ok=frame_ok,
+        if capture_frame:
+            probe("camera frame", "/api/camera/frame", authed=True, on_ok=frame_ok,
               fix="check the C920e and `nova pi logs`")
         probe("faceid", "/api/faceid/status", authed=True,
               on_ok=lambda r, ms: Check("Live", "faceid", "ok", ", ".join(
@@ -421,7 +423,7 @@ def _deps_check(profile: PiProfile, remote: Remote, facts: dict) -> Check:
     return Check("Install", "deps", "fail", tail, "run `nova pi setup`")
 
 
-def run_checks(profile: PiProfile, remote: Remote, *, env_file: Path) -> list[Check]:
+def run_checks(profile: PiProfile, remote: Remote, *, env_file: Path, capture_frame: bool = True) -> list[Check]:
     import cabin
     from cabin.config import Settings
     from cabin.pihost.setup import Ctx, SetupOptions
@@ -444,7 +446,7 @@ def run_checks(profile: PiProfile, remote: Remote, *, env_file: Path) -> list[Ch
                             "run `nova pi setup`"))
         return checks
     bundle = Path(settings.get("PERIPHERAL_TLS_CA") or default_ca_bundle_path()).expanduser()
-    checks.extend(check_live(profile, secret=secret, bundle=bundle))
+    checks.extend(check_live(profile, secret=secret, bundle=bundle, capture_frame=capture_frame))
     return checks
 
 

@@ -501,6 +501,7 @@ class BrainTurn:
         self.outcomes, self.subjects, self.rounds, self._pending = [], {}, [], set()
         self._barrier, self._closing = None, False
         e._turn_outcomes = self.outcomes
+        self.llm.quick_reply = ""
         self.llm.inference_count = 0
         self._ui_pending = 0
         self._ui_idle.set()

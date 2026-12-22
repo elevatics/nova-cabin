@@ -42,10 +42,10 @@ def test_objects_are_capped() -> None:
     assert len(objs) == MAX_OBJECTS
 
 
-def test_plain_text_and_broken_json_become_a_summary_with_no_boxes() -> None:
+def test_plain_text_survives_but_broken_json_stays_private() -> None:
     assert parse_scene_answer("Yes, one person.") == ("Yes, one person.", [])
-    assert parse_scene_answer('{"summary": "cut off", "objects": [') == ('{"summary": "cut off", "objects": [', [])
-    assert parse_scene_answer("[1, 2]") == ("[1, 2]", [])
+    assert parse_scene_answer('{"summary": "cut off", "objects": [') == ("", [])
+    assert parse_scene_answer("[1, 2]") == ("", [])
     assert parse_scene_answer("") == ("", [])
 
 
@@ -77,3 +77,10 @@ def test_missing_summary_is_derived_from_labels_and_empty_object_stays_empty() -
     out = finish_structured("free", raw, Redactor(), None, redact=False)
     assert out["summary"] == "Seen: driver, bag" and len(out["objects"]) == 3
     assert finish_structured("free", "{}", Redactor(), None, redact=False) == {"summary": "", "objects": []}
+
+
+def test_partial_scene_recovers_only_complete_boxes():
+    raw = '{"objects":[{"box":[0.2,0.3,0.6,0.8],"label":"person","confidence":0.9},{"label":"cu'
+    out = finish_structured("free", raw, Redactor(), None, redact=False)
+    assert out["summary"] == "Seen: person"
+    assert len(out["objects"]) == 1

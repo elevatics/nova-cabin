@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import multiprocessing as mp
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -18,7 +20,7 @@ from PIL import Image
 
 from ..guard import is_local_url
 from ..guard.pii import Redactor
-from ..think_filter import strip_think_tags
+from ..think_filter import ThinkStripper, strip_think_tags
 from ..trt_broker.openai_transport import BASE_URL as TRT_BASE_URL
 from ..trt_broker.openai_transport import trt_async_http_client
 from . import hailo_models
@@ -393,6 +395,24 @@ class OllamaVlm:
         return finish_structured(qid, raw, self._redactor, self._bus, redact=not is_local_url(self._base_url))
 
 
+# Match only complete JSON string units, leaving a split escape for the next delta.
+_SUMMARY_PREFIX = re.compile(r'[,{]\s*"summary"\s*:\s*"((?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)')
+
+
+def _partial_summary(text: str) -> str:
+    match = _SUMMARY_PREFIX.search(text)
+    if not match:
+        return ""
+    summary = json.loads('"' + match.group(1) + '"')
+    # A surrogate pair or a special token may span multiple deltas.
+    if summary and "\ud800" <= summary[-1] <= "\udbff":
+        summary = summary[:-1]
+    pos = summary.rfind("<")
+    if pos >= 0 and "<|im_end|>".startswith(summary[pos:]):
+        summary = summary[:pos]
+    return sanitize_answer(ThinkStripper()(summary), redact=False, limit=STRUCTURED_SUMMARY_CHARS)
+
+
 class TrtVlm:
     """Cabin scene questions answered by the ``vlm`` engine of the local TensorRT Edge-LLM daemon."""
 
@@ -465,8 +485,8 @@ class TrtVlm:
             self._bus.publish("vlm.answer", {"question_id": qid, "label": clean})
         return clean
 
-    async def ask_structured(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> dict:
-        """Like ``ask`` but with guided JSON: ``{"summary": str, "objects": [{label, confidence, box}]}``."""
+    def _structured_request(self, frame: np.ndarray, question_id: str, free_text: str | None,
+                            *, stream: bool) -> tuple[str, dict]:
         qid, question = resolve_prompt(question_id, free_text=free_text, speed_kmh=float(self._speed_kmh()))
         if self._closed:
             raise RuntimeError("VLM is closed")
@@ -480,15 +500,51 @@ class TrtVlm:
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
                 ]},
             ],
-            "stream": False,
+            "stream": stream,
             "max_tokens": STRUCTURED_MAX_TOKENS,
             "temperature": 0.0,
             "guided_decoding": {"json_schema": SCENE_SCHEMA, "jump_forward": True},
         }
+        return qid, body
+
+    async def ask_structured(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None) -> dict:
+        """Like ``ask`` but with guided JSON: ``{"summary": str, "objects": [{label, confidence, box}]}``."""
+        qid, body = self._structured_request(frame, question_id, free_text, stream=False)
         r = await self._client().post(f"{TRT_BASE_URL}/chat/completions", json=body, timeout=self._gen_timeout_s)
         r.raise_for_status()
         self._loaded = True
         raw = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        return finish_structured(qid, raw, self._redactor, self._bus, redact=False)
+
+    async def ask_structured_stream(self, frame: np.ndarray, question_id: str, *, free_text: str | None = None,
+                                    on_summary: Callable[[str], None]) -> dict:
+        """Emit cumulative summary text as it arrives, publishing only the finished answer."""
+        qid, body = self._structured_request(frame, question_id, free_text, stream=True)
+        raw = previous = ""
+        async with self._client().stream("POST", f"{TRT_BASE_URL}/chat/completions",
+                                         json=body, timeout=self._gen_timeout_s) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if chunk.get("error"):
+                    raise RuntimeError("Scene analysis stream failed")
+                choice = (chunk.get("choices") or [{}])[0]
+                content = (choice.get("delta") or {}).get("content")
+                if not content:
+                    continue
+                raw += content
+                summary = _partial_summary(strip_think_tags(raw))
+                if summary and summary != previous:
+                    on_summary(summary)
+                    previous = summary
+            else:
+                raise RuntimeError("Scene analysis stream ended unexpectedly")
+        self._loaded = True
         return finish_structured(qid, raw, self._redactor, self._bus, redact=False)
 
 

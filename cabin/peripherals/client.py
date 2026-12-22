@@ -205,6 +205,14 @@ class PeripheralClient:
         resp = await self._request("GET", "/api/faceid/preview", headers=self.auth_headers(), timeout=1.0)
         return bytes(resp.content) if resp.status_code == 200 and resp.content else None
 
+    def camera_socket(self):
+        import ssl
+        from websockets.sync.client import connect
+        url = self.ws_url("/ws/camera")
+        context = ssl.create_default_context(cafile=self.tls_ca) if url.startswith("wss:") else None
+        return connect(url, ssl=context, additional_headers=self.auth_headers(), compression=None,
+                       max_queue=1, open_timeout=3, close_timeout=1)
+
     async def get_camera_frame(self, max_w: int | None = None, q: int | None = None) -> bytes:
         """The latest camera JPEG; ``max_w`` / ``q`` ask the daemon for a smaller preview frame."""
         params = {k: v for k, v in (("max_w", max_w), ("q", q)) if v is not None}

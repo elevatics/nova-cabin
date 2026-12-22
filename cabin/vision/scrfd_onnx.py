@@ -28,7 +28,13 @@ DEFAULT_MIN_SCORE = 0.4
 def model_path() -> Path:
     """``FACE_MODEL``, else ``<models_dir>/scrfd_2.5g_kps.onnx``."""
     raw = os.environ.get("FACE_MODEL", "").strip()
-    return Path(os.path.expanduser(raw)) if raw else models_dir() / MODEL_FILE
+    if raw:
+        return Path(raw).expanduser()
+    default = models_dir() / MODEL_FILE
+    shared = Path(os.environ.get("NOVA_HOME") or "~/.nova").expanduser() / "models" / MODEL_FILE
+    if not os.environ.get("NOVA_MODEL_HOME") and not default.is_file() and shared.is_file():
+        return shared
+    return default
 
 
 def min_score() -> float:
@@ -101,7 +107,12 @@ class ScrfdOnnx:
                 preload()
             except Exception:
                 log.debug("onnxruntime preload_dlls failed", exc_info=True)
-        self._sess = ort.InferenceSession(str(model), providers=providers(ort.get_available_providers()))
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        for pool in ("intra_op", "inter_op"):
+            options.add_session_config_entry(f"session.{pool}.allow_spinning", "0")
+        self._sess = ort.InferenceSession(str(model), sess_options=options, providers=providers(ort.get_available_providers()))
         self._input = self._sess.get_inputs()[0].name
         self._conf = min_score() if conf is None else conf
         self._centers = anchor_centers()

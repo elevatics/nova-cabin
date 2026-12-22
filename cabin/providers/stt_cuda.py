@@ -14,6 +14,7 @@ import ctypes
 import importlib.util
 import json
 import logging
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -25,6 +26,7 @@ import numpy as np
 from ..audio import MIC_SR, wav_bytes
 
 log = logging.getLogger("stt.cuda")
+_closing_sessions: set[asyncio.Task] = set()
 
 DEFAULT_COHERE_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 DEFAULT_NEMOTRON_MODEL = "nvidia/nemotron-speech-streaming-en-0.6b"
@@ -141,6 +143,7 @@ class _CudaLiveSession:
         self._rx: asyncio.Task[None] | None = None
         self._pending: list[bytes] = []
         self._fallback = bytearray()
+        self._finish_at = None
         self._interim = ""
         self._final_text: str | None = None
         self._ws_failed = False
@@ -197,6 +200,10 @@ class _CudaLiveSession:
                         self._interim = txt
                         await self._emit_partial(txt)
                 elif kind == "final":
+                    if self._finish_at is not None:
+                        elapsed = (time.monotonic() - self._finish_at) * 1000
+                        log.info("stt finish_ms=%.1f server_ms=%s reused=%s", elapsed,
+                                 msg.get("latency_ms"), bool(msg.get("full_decode_reused")))
                     self._final_text = str(msg.get("text") or "").strip()
                     self._final_event.set()
                     return
@@ -235,6 +242,7 @@ class _CudaLiveSession:
             await self._connect
         if self._ws is not None and not self._ws_failed:
             try:
+                self._finish_at = time.monotonic()
                 await self._ws.send(json.dumps({"type": "finish"}))
                 await asyncio.wait_for(self._final_event.wait(), timeout=15.0)
             except asyncio.CancelledError:
@@ -243,9 +251,14 @@ class _CudaLiveSession:
             except Exception as exc:  # noqa: BLE001
                 log.debug("cuda stt ws finish failed (%s); falling back to HTTP", exc)
                 self._ws_failed = True
-        await self._close()
         if self._final_text is not None:
+            # The receiver has delivered the final transcript. Keep the close
+            # handshake alive independently of the next turn on a new socket.
+            closing = asyncio.create_task(self._close())
+            _closing_sessions.add(closing)
+            closing.add_done_callback(_closing_sessions.discard)
             return self._final_text
+        await self._close()
         if self._ws_failed:
             raw = bytes(self._fallback)
             return (await asyncio.to_thread(self._stt.transcribe_sync, raw)).strip()

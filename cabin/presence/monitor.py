@@ -67,6 +67,18 @@ class PresenceMonitor:
         self._last_reason = ""
         self.camera = True
         self.camera_muted = False
+        self._greeting_match = None
+
+    def greeting_match(self):
+        """Local display only. A match does not confer a driver session."""
+        if self.camera_muted or self._stopped or self._greeting_match is None:
+            return None
+        uid, checked = self._greeting_match
+        if self.camera and not self._streak:
+            return None
+        if self._clock() - checked >= self._recheck_min * 60:
+            return None
+        return uid
 
     # state -------------------------------------------------------------------
     @property
@@ -88,6 +100,7 @@ class PresenceMonitor:
         self.camera_muted = bool(muted)
         if self.camera_muted:
             self.camera = False
+            self._greeting_match = None
             self._streak = 0
         self._on_change()
 
@@ -162,6 +175,8 @@ class PresenceMonitor:
         while self._changes is not None and not self._changes.empty():
             self._changes.get_nowait()
             changed = True
+        if changed:
+            self._greeting_match = None
         if changed and self._state in ("unknown", "someone") and self._pid is None:
             self._next_check = 0.0
             self._next_poll = 0.0
@@ -192,6 +207,7 @@ class PresenceMonitor:
         done = self._clock()                                         # the gap starts when the scan ends
         self._next_poll = done + (POLL_FAST_S if fast else self._recheck_min * 60.0)
         if not res.available:
+            self._greeting_match = None
             return
         if res.spoof or res.matched:
             self._last_seen = now
@@ -210,6 +226,7 @@ class PresenceMonitor:
         return now + (RETRY_SCHEDULE_S[n] if n < len(RETRY_SCHEDULE_S) else RETRY_STEADY_S)
 
     def _apply(self, res, now: float) -> None:
+        self._greeting_match = None
         interval = now + self._recheck_min * 60.0
         if res.spoof:
             self._retries = 0
@@ -236,6 +253,8 @@ class PresenceMonitor:
         self._retries = 0
         self._last_reason = ""
         self._next_check = interval
+        if res.matched and res.user_id and not self.camera_muted:
+            self._greeting_match = (res.user_id, now)
         profile = self._profiles().get(res.user_id) if res.matched and res.user_id else None
         if profile is None:
             if res.matched:                                          # enrolled on the camera, no profile here
@@ -274,6 +293,7 @@ class PresenceMonitor:
         get_redactor().reset()
 
     def _leave(self, now: float) -> None:
+        self._greeting_match = None
         self._log("left")
         self._bus.publish("presence.left", {"pid": self._pid, "absent_s": round(now - self._last_seen, 1)})
         self._pid, self._name, self._since, self._confirmed_at = None, "", "", None

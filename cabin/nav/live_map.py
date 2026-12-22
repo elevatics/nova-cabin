@@ -104,6 +104,12 @@ def load_library():
     except OSError:
         log.warning("live map library could not be loaded")
         return None
+    if hasattr(lib, "nova_tile_guard"):
+        from .tile_guard import TileGuard
+        try:
+            lib.tile_guard = TileGuard(lib)
+        except OSError:
+            log.warning("Tile validator unavailable, using native loading")
     lib.nova_map_create.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_char_p,
                                     ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
     lib.nova_map_create.restype = ctypes.c_void_p
@@ -525,6 +531,8 @@ class LiveMap:
             return
         if isinstance(value, dict) and value.get("active") is False:
             self.clear()
+            if self._shown:
+                self.hide()
             return
         if not isinstance(value, dict):
             return
@@ -536,9 +544,16 @@ class LiveMap:
             self._results = list(value.get("results") or ())
         if "maneuver" in value and isinstance(value["maneuver"], dict):
             m = value["maneuver"]
-            self._maneuver = (list(m.get("points") or ()), m.get("bearing"))
+            segment = (list(m.get("points") or ()), m.get("bearing"))
+            if segment != self._maneuver:
+                self.set_maneuver(*segment)
         if "camera_mode" in value and value["camera_mode"] in ("follow_3d", "overview"):
             self._camera_mode = str(value["camera_mode"])
+        if value.get("route_started") and value.get("active") and not value.get("map"):
+            self._nav_route, self._pins, self._preview_route = [], [], []
+            self._stops, self._results, self._congestion = [], [], []
+            self.show(announce=False)
+            return
         if not value.get("map"):
             if self._shown and self._map and self._lib:
                 self.set_camera_mode(self._camera_mode)

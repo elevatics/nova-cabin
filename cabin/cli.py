@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -88,6 +89,10 @@ def _paths(env_file: Path | None = None) -> dict[str, Path]:
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     data_raw = os.environ.get("NOVA_CABIN_DATA") or dotenv.get("NOVA_CABIN_DATA") or ""
     data_dir = Path(data_raw).expanduser() if data_raw else (xdg_data / "nova-cabin")
+    model_home = (
+        Path(os.environ["NOVA_MODEL_HOME"]).expanduser()
+        if os.environ.get("NOVA_MODEL_HOME") else data_dir / "models"
+    )
     return {
         "root": ROOT,
         "env": env_path,
@@ -95,8 +100,9 @@ def _paths(env_file: Path | None = None) -> dict[str, Path]:
         "vault_key": vault.key_path(),
         "data": data_dir,
         "logs": data_dir / "logs",
-        "nova_models": data_dir / "models",
-        "driveos_models": xdg_data / "drive-os" / "models",
+        "nova_models": model_home,
+        "driveos_models": (model_home / "drive-os" if os.environ.get("NOVA_MODEL_HOME")
+                           else xdg_data / "drive-os" / "models"),
         "config_dir": xdg_cfg / "nova-cabin",
     }
 
@@ -312,6 +318,8 @@ def export_debug_bundle(
     day: str | None = None,
     last: int | None = None,
     pi_bundle: PiBundle | None = None,
+    thor_setup_files: dict[str, bytes] | None = None,
+    include_setup: bool = False,
 ) -> tuple[Path, int]:
     """Create a redacted diagnostic zip bundle containing logs, errors, doctor, system, config keys & perf stats."""
     paths = _paths(env_file)
@@ -368,6 +376,23 @@ def export_debug_bundle(
                         })
             for name, kept_lines in kept_by_file.items():
                 put_text(f"logs/{name}", "\n".join(kept_lines) + "\n")
+
+        if include_setup:
+            setup_logs = sorted(p for p in paths["logs"].glob("*setup*.log")
+                                if not p.is_symlink() and p.is_file())
+            extra = Path(os.environ.get("NOVA_HOME") or Path.home() / ".nova") / "logs"
+            if extra != paths["logs"] and os.environ.get("NOVA_MODEL_HOME"):
+                setup_logs.extend(p for p in extra.glob("*setup*.log") if p.is_file() and not p.is_symlink())
+            if not setup_logs:
+                put_text("logs/setup/NO_SETUP_LOG.txt", "No saved setup transcript was found.\n")
+            for src in setup_logs:
+                # Keep a complete, bounded transcript. Every line uses the same secret scrubber as app logs.
+                if src.stat().st_size > 64 * 1024 * 1024:
+                    put_text(f"logs/setup/{src.name}.omitted.txt", "Setup transcript exceeded 64 MiB.\n")
+                    continue
+                put_text(f"logs/setup/{src.name}", src.read_text(encoding="utf-8", errors="replace"))
+            for name, data in (thor_setup_files or {}).items():
+                put_text(f"thor/setup/{name}", data.decode("utf-8", errors="replace"))
 
         put_text("logs/errors.txt", "\n".join(error_lines) + ("\n" if error_lines else "No errors recorded.\n"))
 
@@ -428,7 +453,67 @@ def _collect_pi_part(args: argparse.Namespace) -> PiBundle | None:
 
     with tempfile.TemporaryDirectory(prefix="nova-pi-export-") as tmp:
         return collect_pi_bundle(prof, Remote(prof.ssh_target), since=args.since, day=args.day,
-                                 last=args.last, workdir=Path(tmp), env_file=args.env)
+                                 last=args.last, workdir=Path(tmp), env_file=args.env,
+                                 include_setup=bool(args.setup))
+
+
+def _collect_thor_setup_part(args: argparse.Namespace) -> dict[str, bytes]:
+    """Collect bounded setup transcripts from an optional configured inference host."""
+    if not args.setup:
+        return {}
+    target = config.Settings.load(args.env).get("THOR_SSH_TARGET").strip()
+    if not target:
+        return {"NOT_CONFIGURED.txt": b"THOR_SSH_TARGET is unset; remote setup logs were not collected.\n"}
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target):
+        return {"EXPORT_FAILED.txt": b"THOR_SSH_TARGET must be a simple SSH config alias.\n"}
+    from .pihost.remote import Remote
+
+    remote = Remote(target)
+    home_res = remote.run('printf %s "$HOME"', timeout=10)
+    if not home_res.ok:
+        return {"EXPORT_FAILED.txt": b"Could not reach the configured inference host.\n"}
+    home = home_res.out.strip()
+    if not home.startswith("/") or "\n" in home:
+        return {"EXPORT_FAILED.txt": b"Remote home directory response was invalid.\n"}
+    listing = remote.run(
+        'for d in "$HOME/.nova/logs" "$HOME/.local/share/nova-cabin/logs"; do '
+        '[ -d "$d" ] && find "$d" -maxdepth 1 -type f -name "*setup*.log" -printf "%p\\t%s\\n"; '
+        'done | sort', timeout=15)
+    if not listing.ok:
+        return {"EXPORT_FAILED.txt": b"Could not list remote setup transcripts.\n"}
+    files: dict[str, bytes] = {}
+    total = 0
+    with tempfile.TemporaryDirectory(prefix="nova-thor-setup-") as tmp:
+        for index, line in enumerate(listing.out.splitlines()):
+            remote_file, sep, raw_size = line.rpartition("\t")
+            name = Path(remote_file).name
+            if not sep or not re.fullmatch(r"(?:pi-)?setup-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?\.log", name):
+                continue
+            try:
+                size = int(raw_size)
+            except ValueError:
+                continue
+            if size < 0 or size > 64 * 1024 * 1024 or total + size > 256 * 1024 * 1024:
+                files[f"{name}.omitted.txt"] = b"Transcript omitted because it exceeded the export size limit.\n"
+                continue
+            if remote_file not in (home + "/.nova/logs/" + name, home + "/.local/share/nova-cabin/logs/" + name):
+                continue
+            if not re.fullmatch(r"/[A-Za-z0-9_./-]+", remote_file):
+                continue
+            local = Path(tmp) / f"{index}-{name}"
+            copied = remote.copy_from(remote_file, local, timeout=120)
+            if not copied.ok:
+                files[f"{name}.copy-failed.txt"] = b"Copying this remote setup transcript failed.\n"
+                continue
+            data = local.read_bytes()
+            if len(data) > 64 * 1024 * 1024 or total + len(data) > 256 * 1024 * 1024:
+                files[f"{name}.omitted.txt"] = b"Transcript omitted because it exceeded the export size limit.\n"
+                continue
+            total += len(data)
+            files[name] = data
+    if not files:
+        files["NO_SETUP_LOG.txt"] = b"No remote setup transcripts were found.\n"
+    return files
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
@@ -454,9 +539,11 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     if args.export is not None:
         target = Path(args.export) if args.export else None
         pi_bundle = _collect_pi_part(args)
+        thor_setup_files = _collect_thor_setup_part(args)
         out_path, nfiles = export_debug_bundle(
             target, env_file=args.env, since_ts=since_ts, run_doctor=not args.no_doctor,
-            day=args.day, last=args.last, pi_bundle=pi_bundle)
+            day=args.day, last=args.last, pi_bundle=pi_bundle, thor_setup_files=thor_setup_files,
+            include_setup=args.setup)
         size_kb = out_path.stat().st_size / 1024.0
         print(f"Exported debug bundle: {out_path} ({nfiles} files, {size_kb:.1f} KB)")
         return 0
@@ -560,6 +647,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", type=Path, default=ROOT / ".env", help="path to .env file")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    audit = sub.add_parser("config-check", help="validate cockpit settings without exposing values")
+    audit.add_argument("--offline", action="store_true", help="skip live socket checks")
+    audit.add_argument("--seal", action="store_true", help="restrict permissions and seal secrets first")
+    audit.add_argument("--demo-keys", action="store_true", help="require search and navigation credentials")
     sub.add_parser("run", help="launch the Nova Cabin application (main.py)")
     sub.add_parser("setup", help="run setup.sh installer")
     sub.add_parser("doctor", help="run peripheral, model, key and vault health checks")
@@ -579,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="export redacted logs + diagnostics into a zip bundle")
     lp.add_argument("--no-doctor", action="store_true", help="skip live doctor probes during --export")
     lp.add_argument("--no-pi", action="store_true", help="skip the paired Pi's part of --export")
+    lp.add_argument("--setup", action="store_true", help="include the complete local installer transcript")
 
     pp = sub.add_parser("peripheral-daemon", help="run secured peripheral bridge (GPS, F455 FaceID RPC, cam, audio)")
     pp.add_argument("--host", default=None, help="bind host (default: PERIPHERAL_HOST or 127.0.0.1)")
@@ -607,6 +699,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args, rest = ap.parse_known_args(argv)
 
+    board = Path("/proc/device-tree/model")
+    if board.is_file() and b"thor" in board.read_bytes().lower():
+        home = Path(os.environ.get("NOVA_HOME") or Path.home() / ".nova")
+        os.environ.setdefault("NOVA_MODEL_HOME", str(home / "models"))
+        os.environ.setdefault("HF_HOME", str(home / "models/huggingface"))
+    if args.cmd == "config-check":
+        from .config_check import check
+        return check(args.env, seal=args.seal, demo_keys=args.demo_keys, offline=args.offline)
     if args.cmd == "run":
         cmd = [sys.executable, str(ROOT / "main.py"), *rest]
         if "--env" not in rest and args.env != ROOT / ".env":
@@ -627,6 +727,10 @@ def main(argv: list[str] | None = None) -> int:
             v_argv = ["--env", str(args.env), *v_argv]
         return vault.main(v_argv)
     if args.cmd == "logs":
+        if rest == ["export"]:
+            args.export = ""
+        elif rest:
+            ap.error("unexpected logs arguments")
         return _cmd_logs(args)
     if args.cmd == "peripheral-daemon":
         from .peripherals.daemon import run_daemon

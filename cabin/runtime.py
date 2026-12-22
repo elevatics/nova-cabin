@@ -47,16 +47,29 @@ class Runtime:
             finally:
                 self._ready.set()
         self.loop.create_task(boot())
-        self.loop.run_forever()
+        try:
+            self.loop.run_forever()
+        finally:
+            self.loop.close()
 
     def call(self, fn, *args) -> None:
         """Run a sync engine method on the engine loop."""
         self.loop.call_soon_threadsafe(fn, *args)
 
     def shutdown(self) -> None:
+        for device in (getattr(self.engine, "mic", None), getattr(self.engine, "player", None)):
+            if device is not None:
+                try:
+                    device.close()
+                except Exception:                        # noqa: BLE001
+                    log.exception("audio close failed")
+        timeout_s = float(self.engine.cfg.num("SHUTDOWN_CLOSER_TIMEOUT_S", 15.0)) + 10.0
         fut = asyncio.run_coroutine_threadsafe(self.engine.stop(), self.loop)
         try:
-            fut.result(10)
+            fut.result(timeout_s)
         except Exception:                                # noqa: BLE001
-            pass
+            log.exception("engine stop failed")
         self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=2.0)
+        if self.thread.is_alive():
+            log.warning("engine thread still running after shutdown")

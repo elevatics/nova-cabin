@@ -188,7 +188,7 @@ class AICEnhanceProcessor(_BaseFrameProcessor):
         n_samples = max(1, int(getattr(self._filter, "_frames_per_block", 240) or 240))
         silence = b"\x00" * (n_samples * 2)
         try:
-            out = await self._filter.filter(silence)
+            out = await self._filter.flush_tail() if hasattr(self._filter, "flush_tail") else await self._filter.filter(silence)
         except Exception:  # noqa: BLE001
             return
         if out:
@@ -219,7 +219,7 @@ class AICEnhanceProcessor(_BaseFrameProcessor):
             await self.push_frame(frame, direction)
             return
         if isinstance(frame, VADUserStoppedSpeakingFrame):
-            if getattr(frame, "stop_secs", None) == 0.0:
+            if getattr(frame, "stop_secs", None) == 0.0 or hasattr(self._filter, "flush_tail"):
                 await self._flush_tail(direction)
             await self.push_frame(frame, direction)
             return
@@ -251,3 +251,32 @@ class AICEnhanceProcessor(_BaseFrameProcessor):
                         await self.push_frame(out, direction)
                     return
         await self.push_frame(frame, direction)
+
+
+class StreamingFilter:
+    """One CPU denoiser per audio stream."""
+    def __init__(self, model):
+        self.stream = model.new_stream()
+        self.enabled = True
+
+    async def start(self, sample_rate):
+        self.rate = sample_rate
+
+    async def stop(self):
+        self.stream.reset()
+
+    async def process_frame(self, frame):
+        if hasattr(frame, "enable"):
+            self.enabled = frame.enable
+            self.stream.reset()
+
+    async def filter(self, audio):
+        if not self.enabled:
+            return audio
+        return float_to_pcm(self.stream.process(pcm_to_float(audio), sr=self.rate))
+
+    async def flush_tail(self):
+        try:
+            return float_to_pcm(self.stream.flush()) if self.enabled else b""
+        finally:
+            self.stream.reset()

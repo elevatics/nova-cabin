@@ -54,3 +54,16 @@ def test_format_speech(raw, spoken):
 
 def test_clean_text_unchanged():
     assert format_speech("Turn left at the next light.") == "Turn left at the next light."
+
+
+def test_interruption_note_stays_out_of_voice_display_and_model():
+    from cabin.engine import clean_for_speech
+    from cabin.prompt_prefix import prepare_trt_request
+    marker = "(interrupted by the driver)"
+    reply = "How can I help?"
+    for i in range(1, len(marker)+1):
+        assert clean_for_speech(reply + " …" + marker[:i]) == reply
+    original = {"role": "assistant", "content": reply + " …" + marker}
+    assert prepare_trt_request({"messages": [original]})["messages"][0]["content"] == reply
+    assert original["content"].endswith(marker)
+    assert clean_for_speech("Try (eco mode).") == "Try (eco mode)."

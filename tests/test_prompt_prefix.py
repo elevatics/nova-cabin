@@ -231,7 +231,7 @@ def _legacy_system(monkeypatch, extra, hint, **cfg):
     import datetime as dt
 
     monkeypatch.setattr(cabin_tools, "local_now", lambda v: dt.datetime(2030, 1, 2, 15, 4, tzinfo=dt.UTC))
-    rig = Rig(llm=None, extra=extra, PROMPT_STATIC_PREFIX="false", **cfg)
+    rig = Rig(llm=None, extra=extra, PROMPT_STATIC_PREFIX="false", VEHICLE_POWERTRAIN="ev", **cfg)
     return rig.eng._system(hint)["content"]
 
 
@@ -239,9 +239,33 @@ def test_legacy_prompt_is_unchanged_when_static_prefix_is_off(monkeypatch):
     state = ("Now: Wednesday January 2 2030, 3:04 PM. Car location: unknown, no GPS position yet "
              "(call get_current_location; never assume a city). Battery 82% (~254 mi range). Cabin 72°F.")
     assert _legacy_system(monkeypatch, [], "", metric=True, ASSISTANT_NAME="Zed", DRIVER_NAME="Sam") == (
-        "You are Zed, the voice assistant built into a Model Y. You are talking to the driver (Sam) while they "
+        "You are Zed, the voice assistant built into a battery electric car. You are talking to the driver (Sam) while they "
         "drive.\n" + state + " Units: metric (km, °C).\n" + _LEGACY_RULES)
     assert _legacy_system(monkeypatch, ["EXTRA ONE", "EXTRA TWO"], "HINT", metric=False) == (
-        "You are Aria, the voice assistant built into a Model Y. You are talking to the driver (Driver) while "
+        "You are Aria, the voice assistant built into a battery electric car. You are talking to the driver (Driver) while "
         "they drive.\n" + state + " Units: imperial (miles, °F).\n" + _LEGACY_RULES
         + "\nEXTRA ONE\nEXTRA TWO\nHINT")
+
+
+def test_snapshot_budget_keeps_dialogue_tools_and_current_context():
+    from cabin.prompt_prefix import compact_snapshots, seal_live_context
+    rows = [{"role": "user", "content": "first"}]
+    seal_live_context(rows, "old")
+    rows.extend([{"role": "tool", "content": "ok"}, {"role": "user", "content": "next"}])
+    seal_live_context(rows, "current")
+    before = list(rows)
+    assert compact_snapshots(rows) == 0
+    assert compact_snapshots(rows, 1) > 0
+    assert rows[0]["content"] == "first" and "old" in before[0]["content"]
+    assert rows[1:] == before[1:]
+
+
+def test_contacts_serialized_once_inside_fence():
+    import json
+    from cabin.tools import tool_result_json
+    from cabin.guard.firewall import wrap_untrusted
+    people = [{"name": "Pilot"}]
+    data = {"service": "contacts", "contacts": people, "content": wrap_untrusted("contacts", json.dumps(people))}
+    out = tool_result_json(data)
+    assert out.count("Pilot") == 1 and json.loads(out)["content"] == data["content"]
+    assert data["contacts"] == people

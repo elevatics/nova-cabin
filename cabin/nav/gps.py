@@ -52,7 +52,7 @@ async def remote_gps_stream(
     *,
     poll_s: float = 1.0,
     initial_backoff_s: float = 1.0,
-    max_backoff_s: float = 30.0,
+    max_backoff_s: float = 5.0,
     ping_interval: float = 20.0,
     ping_timeout: float = 20.0,
     ws_connect: Callable[..., object] | None = None,
@@ -85,7 +85,12 @@ async def remote_gps_stream(
                 conn_ctx = connect_fn(ws_uri, extra_headers=hdr, **ws_kw)
             async with conn_ctx as ws:  # type: ignore[union-attr]
                 backoff = max(0.05, float(initial_backoff_s))
-                async for raw in ws:
+                frames = aiter(ws)
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(anext(frames), timeout=5.0)
+                    except StopAsyncIteration:
+                        break
                     disconnected_after_open = True
                     try:
                         payload = json.loads(raw)
@@ -103,7 +108,7 @@ async def remote_gps_stream(
         # If WS couldn't open (e.g. non-WS proxy/transport), try HTTP /api/gps before backoff sleep.
         http_ok = False
         try:
-            payload = await client.get_gps()
+            payload = await asyncio.wait_for(client.get_gps(), timeout=3.0)
             http_ok = True
             fix = _fix_from_remote_payload(payload)
             if fix is not None:
@@ -309,10 +314,52 @@ class GpsFeed:
         self._cand_label = ""
         self._dirty = False
         self._pub: tuple | None = None
+        self._park_samples = deque(maxlen=32)
+        self._published_motion = None
         self._last_obj: GpsFix | None = None
         self.gear = "P"
         self._cur_spec = ""
         self._noted: set[str] = set()
+
+    @property
+    def comfort_park(self) -> bool:
+        """Simulated seats and mirrors only. Never authorize a door from filtered speed."""
+        samples = self._park_samples
+        if (self.vehicle.fix_state != "fix" or self.gear != "P" or not self._still.stationary
+                or len(samples) < 5 or not 0 <= self._clock() - samples[-1][0] <= min(3, self.timeout_s)
+                or samples[-1][0] - samples[0][0] < self._gear.park_s):
+            return False
+        speeds = [speed for _, speed, _ in samples]
+        return (speeds[-1] < self._gear.park_mps and statistics.median(speeds) < 0.35
+                and sum(speed >= self._gear.park_mps for speed in speeds) <= 1
+                and haversine(samples[0][2], samples[-1][2]) <= 3)
+
+    def _calibrate_park(self, fix, now):
+        """Bounded stationary window for simulated comfort controls only."""
+        samples = self._park_samples
+        if samples and now - samples[-1][0] > 3:
+            samples.clear()
+        if fix.speed_mps is None or not 0 <= fix.speed_mps < 1.5:
+            samples.clear()
+            return
+        while samples and now - samples[0][0] > 9:
+            samples.popleft()
+        if samples and now - samples[-1][0] < 0.4:
+            if fix.speed_mps >= self._gear.park_mps:
+                samples.clear()
+            return
+        if not samples or now > samples[-1][0]:
+            samples.append((now, fix.speed_mps, fix.point))
+
+    @property
+    def confirms_standstill(self) -> bool:
+        """A filtered display speed of zero alone cannot authorize simulator door changes."""
+        if self.vehicle.fix_state == "sim":
+            return self.spec.lower() == "sim" or not self.enabled
+        if self._last_fix is None or self._last_obj is None or self.vehicle.fix_state != "fix":
+            return False
+        return (0 <= self._clock() - self._last_fix <= min(3, self.timeout_s)
+                and self._last_obj.speed_mps == 0 and self._still.stationary)
 
     def _note(self, key: str, msg: str, *args) -> None:
         """Log a line once per feed run, not once per retry cycle."""
@@ -349,6 +396,7 @@ class GpsFeed:
         if not on:
             self._to_off()
             return
+        self._park_samples.clear()
         self._last_fix = None
         self._prev = None
         self._still.reset()
@@ -417,14 +465,18 @@ class GpsFeed:
         holding = (self._auto and self._cur_spec == "gpsd") or self._cur_spec == "peripheral"
         if self._cons and not self._cons.done() and not holding and now - max(self._cand_t0, self._last_fix or 0.0) > self.timeout_s:
             self._cons.cancel()
+        if self.vehicle.fix_state == "fix" and self._published_motion != self._motion_status():
+            self._dirty = True
         if self._dirty and now - self._last_emit >= EMIT_INTERVAL_S:
             self._publish(now, self._last_obj)
 
     # ── state ──
     def _on_fix(self, fix: GpsFix) -> None:
         if fix.accuracy_m is not None and fix.accuracy_m > self.max_accuracy_m:
+            self._park_samples.clear()
             return
         now = self._clock()
+        self._calibrate_park(fix, now)
         self._last_fix = now
         v = self.vehicle
         lat, lon, speed = self._still.update(fix)
@@ -445,7 +497,7 @@ class GpsFeed:
         v.fix_state = "fix"
         if entering:
             self._publish(now, fix)
-        elif self._differs():
+        elif self._differs() or self._published_motion != self._motion_status():
             self._dirty = True
             if now - self._last_emit >= EMIT_INTERVAL_S:
                 self._publish(now, fix)
@@ -479,6 +531,9 @@ class GpsFeed:
         self.vehicle.fix_state = state
         self._publish(self._clock())
 
+    def _motion_status(self):
+        return self.gear, self.confirms_standstill, self.comfort_park
+
     def _differs(self) -> bool:
         v = self.vehicle
         if self._pub is None:
@@ -489,6 +544,7 @@ class GpsFeed:
 
     def _publish(self, now: float, fix: GpsFix | None = None) -> None:
         v = self.vehicle
+        self._published_motion = self._motion_status()
         self._last_emit = now
         self._dirty = False
         self._pub = (v.lat, v.lon, v.heading)

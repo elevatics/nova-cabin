@@ -523,3 +523,38 @@ async def test_set_interval_extends_and_shortens_next_check():
     assert mon._next_check == pytest.approx(confirmed + 5 * 60.0)
     await mon.step()
     assert ident.calls == 2
+
+
+@aio
+async def test_unlinked_greeting_is_local_and_never_grants_a_session():
+    from types import SimpleNamespace
+    from cabin.presence.plugin import greet
+
+    mon, clock, _ = rig(Face(), Identity(match("fixture")))
+    await mon.step()
+    await mon.step()
+    spoken = []
+
+    async def speak(queue):
+        spoken.append(await queue.get())
+        assert await queue.get() is None
+
+    engine = SimpleNamespace(driver_sheet=SimpleNamespace(greeting_name=lambda uid: "Pilot", consent={"face": True}),
+                             emit=lambda *_: None, _speak_loop=speak)
+    assert await greet(engine, mon, "Hello there, good morning.")
+    assert spoken == ["Good morning, Pilot."]
+    assert await greet(engine, mon, "Nova, good evening. Can you recognize me?")
+    assert spoken.pop() == "Good evening, Pilot."
+    assert not await greet(engine, mon, "Open the door. Can you recognize me?")
+    assert mon.info()["pid"] is None and mon.state == "unknown"
+    assert not await greet(engine, mon, "Hello, open the door")
+    engine.driver_sheet.consent["face"] = False
+    assert not await greet(engine, mon, "Hello")
+    assert await greet(engine, mon, "Do you recognize me?")
+    assert spoken.pop() == "I can't confirm who you are right now."
+    assert len(spoken) == 1
+    clock.now += 60 * mon.recheck_min
+    assert not mon.greeting_match()
+    mon._apply(match("fixture"), clock())
+    mon.set_camera_muted(True)
+    assert not mon.greeting_match()

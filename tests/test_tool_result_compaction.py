@@ -131,3 +131,11 @@ def test_long_result_is_clipped_for_every_provider(kind):
     rig = _drive(kind, 5000, "ollama")
     assert "trimmed]" in str(_tool_texts(rig.llm.seen[-1]))
     assert len(str(_tool_texts(rig.llm.seen[-1])[0])) < 2000
+
+
+def test_json_history_preserves_late_safety_decision():
+    rows = _history(json.dumps({"payload": "x" * 3000, "blocked": True, "ok": False}))
+    assert clip_tool_results(rows, 1200) == 1
+    result = json.loads(rows[2]["content"])
+    assert result["blocked"] and not result["ok"] and result["truncated"]
+    assert clip_tool_results(rows, 1200) == 0

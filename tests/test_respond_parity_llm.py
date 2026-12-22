@@ -93,7 +93,10 @@ def system_for(**vehicle):
 
 def location_line(system):
     s = system["content"]
-    return s[s.index("Car location: "):s.index(" Battery")]
+    start = s.index("Car location: ")
+    end = s.index(" Battery", start)
+    fuel = s.find(" Fuel ", start, end)
+    return s[start:fuel if fuel >= 0 else end]
 
 
 def test_system_location_branches():

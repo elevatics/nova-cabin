@@ -173,7 +173,7 @@ class PlacesService:
                 lat=float(loc.lat), lon=float(loc.lon),
                 address=str(feat.get("address") or ""),
                 distance_m=float(dist), drive_s=float(drive),
-                rating=float(rating) if rating is not None else 4.5,
+                rating=float(rating) if rating is not None else 0.0,
                 cover_uri=cover, as_of=as_of))
         return out
 

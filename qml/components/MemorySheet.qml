@@ -26,7 +26,7 @@ Item {
                 font.pixelSize: Theme.fsBody
                 text: !root.available ? "Memory is not available right now."
                       : (root.fields.length === 0 ? "Nothing yet. Nova learns your places and preferences as you talk."
-                                                  : "Tap Forget to remove a single item. Nova only sends a short, coarse summary to the assistant.")
+                                                  : "Saved preferences only. Your name lives in Profile. Live vehicle state and Face ID checks stay separate. Tap Forget to remove an item.")
             }
             Repeater {
                 model: root.fields

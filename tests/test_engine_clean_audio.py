@@ -67,6 +67,51 @@ def run(eng, n, lag=2, stall_after=None):
     asyncio.run(go())
 
 
+def test_tapped_stream_without_vad_finishes_only_current_session():
+    async def go():
+        eng = make("off")
+        eng._listen_session = None
+        callbacks = []
+        replies = []
+
+        class Streaming(Session):
+            async def finish(self):
+                return "final question"
+
+            async def cancel(self):
+                pass
+
+        def session(callback):
+            callbacks.append(callback)
+            return Streaming()
+
+        async def respond(text):
+            replies.append(text)
+
+        eng.stt = SimpleNamespace(session=session)
+        eng._respond = respond
+        eng._begin_listen(False)
+        eng._begin_listen(False)
+        await callbacks[0]("stale question")
+        eng._listen_armed_at -= 8
+        eng._on_frame(raw(0))
+        assert eng.state == "idle" and not replies
+        for tap in (False, True):
+            eng._begin_listen(False)
+            await callbacks[-1]("unfinished")
+            assert eng.state == "listening"
+            if tap:
+                eng.tap()
+            else:
+                eng._listen_armed_at -= 8
+                eng._on_frame(raw(0))
+            assert eng.state == "thinking"
+            await eng._turn
+        assert replies == ["final question"] * 2
+
+    asyncio.run(go())
+
+
 def test_aec_on_feeds_clean_in_order():
     eng = make("on")
     run(eng, 30)

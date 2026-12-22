@@ -5,6 +5,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import time
 import re
 from typing import Any
 
@@ -122,6 +123,8 @@ async def _call_service_read(
     }
     if res.structured is not None:
         out["structured"] = res.structured
+    elif service == "gmail" and not flagged:
+        out["structured"] = payload(res)
     return out, None
 
 
@@ -138,8 +141,116 @@ async def workspace_connectors_status(engine, _args=None) -> tuple[dict, dict | 
     return st, None, None
 
 
+def _mail_ref(engine, pid, kind=None, ident=None):
+    """Keep only short-lived identifiers, scoped to this driver and selection."""
+    if kind:
+        engine._mail_selection = (pid, kind, ident, time.monotonic())
+    owner, selected, key, stamp = getattr(engine, "_mail_selection", ("", "", "", 0))
+    if not pid or owner != pid or time.monotonic() - stamp > 300:
+        return "", ""
+    return selected, key
+
+
+def _mail_intent(engine):
+    for msg in reversed(getattr(engine, "messages", ())):
+        if msg.get("role") == "user":
+            return str(msg.get("content", "")).casefold()
+    return ""
+
+
+def mail_body_request(engine, text):
+    match = re.fullmatch(
+        r"(?:please )?read (?:me )?(?:(?:the |my |that )?(draft|email|message|mail)(?: body)?|(?:the )?body|it back)(?: to me)?(?: please)?[.?!]*",
+        text.strip().casefold())
+    if not match:
+        return None
+    pid = _active_pid(engine)
+    kind, key = _mail_ref(engine, pid)
+    target = match.group(1)
+    if not key or (target and (target == "draft") != (kind == "draft")):
+        return None
+    return pid, kind, key
+
+
+async def read_selected_body(engine, selection):
+    pid, kind, key = selection
+    failure = "I couldn't verify that body. Please open it again."
+    if _active_pid(engine) != pid or _mail_ref(engine, pid) != (kind, key):
+        return failure
+    name, field = ("gmail_draft_read", "draft_id") if kind == "draft" else ("gmail_inbox_read", "message_id")
+    result, _, _ = await engine._timed_tool(name, {field: key})
+    data = result.get("structured") or {}
+    if (result.get("error") or result.get("is_error") or result.get("flagged")
+            or not isinstance(data, dict) or data.get("id") != key or _active_pid(engine) != pid):
+        return failure
+    body = data.get("plaintextBody")
+    if not isinstance(body, str) or not body.strip() or re.search(r"[<>{}]", body[:400]):
+        return failure
+    return body.strip()[:400] + ("… That's the first part." if len(body.strip()) > 400 else "")
+
+
+async def gmail_draft_read(engine, args=None):
+    a = args or {}
+    pid = _active_pid(engine)
+    kind, current = _mail_ref(engine, pid)
+    key = a.get("draft_id") or (current if kind == "draft" and not a.get("query") else "")
+    if key:
+        _mail_ref(engine, pid, "list", "")
+        return await _call_draft_read(engine, pid, key)
+    result, card = await _call_service_read(engine, "gmail", ("list_drafts",),
+                                            {"query": a.get("query"), "pageSize": 5})
+    _mail_ref(engine, pid, "list", "")
+    return result, card, None
+
+
+async def _call_draft_read(engine, pid, key):
+    result, card = await _call_service_read(engine, "gmail", ("get_draft",),
+                                            {"draftId": key, "messageFormat": "PLAIN_TEXT"})
+    if ((result.get("structured") or {}).get("id") == key and _active_pid(engine) == pid
+            and not result.get("is_error") and not result.get("flagged")):
+        _mail_ref(engine, pid, "draft", key)
+    return result, card, None
+
+
+async def gmail_draft_update(engine, args=None):
+    a = args or {}
+    pid = _active_pid(engine)
+    kind, key = _mail_ref(engine, pid)
+    if kind != "draft" or not key or (a.get("draft_id") and a["draft_id"] != key):
+        return {"error": "Open the specific draft before editing it."}, None, None
+    changes = {k: a[k] for k in ("subject", "body") if isinstance(a.get(k), str) and a[k].strip()}
+    if not changes:
+        return {"error": "What should I change in the draft?"}, None, None
+    google = getattr(engine, "google", None)
+    if not google or not google.service_enabled(pid, "gmail"):
+        return {"error": "Reconnect Gmail to edit the draft."}, None, None
+    mcp = engine.google_mcp
+    try:
+        current = await mcp.call_tool("gmail", "get_draft", {"draftId": key, "messageFormat": "PLAIN_TEXT"}, pid=pid)
+        if isinstance(current, InputRequired) or current.is_error or payload(current).get("id") != key:
+            return {"error": "I couldn't verify the selected draft."}, None, None
+        old = payload(current)
+        card = {"action": "update_draft", "target": "Gmail", "title": str(old.get("subject") or "Untitled")[:100],
+                "details": " · ".join(f"{k}: {v}" for k, v in changes.items())[:500]}
+        if _active_pid(engine) != pid or _mail_ref(engine, pid) != ("draft", key):
+            return {"error": "Draft selection changed. Please open it again."}, None, None
+        saved = payload(await gated_call(mcp, engine.google_gate, pid, "gmail", "update_draft",
+                                         {"draftId": key, **changes}, card))
+    except Declined:
+        return {"status": "cancelled"}, None, None
+    except (GoogleError, McpError):
+        return {"error": "I couldn't verify the edit. Check Gmail before retrying."}, None, None
+    if saved.get("id") != key:
+        return {"error": "I couldn't confirm the draft update."}, None, None
+    _mail_ref(engine, pid, "draft", key)
+    return {"status": "draft_updated", "id": key}, None, None
+
+
 async def gmail_inbox_read(engine, args: dict | None = None) -> tuple[dict, dict | None, None]:
     a = args or {}
+    pid = _active_pid(engine)
+    _mail_ref(engine, pid, "list", "")
+    engine._reply_thread = None
     thread_id = str(a.get("thread_id") or "").strip()
     msg_id = str(a.get("message_id") or "").strip()
     query = str(a.get("query") or "in:inbox").strip()
@@ -148,13 +259,13 @@ async def gmail_inbox_read(engine, args: dict | None = None) -> tuple[dict, dict
         res, err_card = await _call_service_read(
             engine, "gmail",
             ("get_thread", "gmail_get_thread"),
-            {"threadId": thread_id, "id": thread_id, "messageFormat": "FULL"},
+            {"threadId": thread_id, "id": thread_id, "messageFormat": "PLAIN_TEXT"},
         )
     elif msg_id:
         res, err_card = await _call_service_read(
             engine, "gmail",
-            ("get_message", "gmail_get_message", "get_thread", "read_message"),
-            {"messageId": msg_id, "threadId": msg_id, "id": msg_id, "message_id": msg_id, "messageFormat": "FULL"},
+            ("get_message", "gmail_get_message", "read_message"),
+            {"messageId": msg_id, "threadId": msg_id, "id": msg_id, "message_id": msg_id, "messageFormat": "PLAIN_TEXT"},
         )
     else:
         res, err_card = await _call_service_read(
@@ -172,6 +283,17 @@ async def gmail_inbox_read(engine, args: dict | None = None) -> tuple[dict, dict
         )
     if err_card is not None:
         return res, err_card, None
+    if not res.get("is_error") and not res.get("error") and not res.get("flagged"):
+        data = res.get("structured") or {}
+        if not isinstance(data, dict) or _active_pid(engine) != pid:
+            return {"error": "Select the message again."}, None, None
+        if msg_id and data.get("id") != msg_id:
+            msg_id = ""
+        if thread_id:
+            messages = data.get("messages") or []
+            msg_id = messages[0].get("id", "") if len(messages) == 1 and isinstance(messages[0], dict) else ""
+        engine._reply_thread = thread_id or data.get("threadId")
+        _mail_ref(engine, pid, "message" if msg_id else "list", msg_id)
     label = f"ID: {thread_id or msg_id}" if (thread_id or msg_id) else f"Query: {query}"
     card = None if res.get("error") or res.get("is_error") else {
         "title": "Gmail Thread" if (thread_id or msg_id) else "Gmail Inbox",
@@ -316,6 +438,10 @@ async def contacts_read(engine, args: dict | None = None) -> tuple[dict, dict | 
         return {"connected": True, "service": "contacts", "error": str(exc)}, None, None
     fenced, flagged = _fence_text(engine, "contacts", json.dumps(people, ensure_ascii=False))
     card = {
+        "kind": "contacts",
+        "rows": [{"icon": "user", "label": str(person.get("name") or "Contact"),
+                  "value": str((person.get("phones") or person.get("emails") or [""])[0])}
+                 for person in people],
         "title": "Google Contacts",
         "subtitle": f"Query: {query}" if query else f"{len(people)} contact(s)",
         "body": f"Loaded {len(people)} contact(s).",
@@ -352,6 +478,14 @@ async def gmail_draft_create(engine, args: dict | None = None) -> tuple[dict, di
     subject = str(a.get("subject") or "").strip() or "(No subject)"
     body = str(a.get("body") or "")
     reply_to = str(a.get("reply_to_message_id") or "").strip() or None
+    intent = _mail_intent(engine)
+    kind, selected = _mail_ref(engine, pid)
+    if re.search(r"\b(edit|revise|update|change|rewrite)\b", intent) and kind == "draft":
+        return {"error": "Use gmail_draft_update on the selected draft. Do not create a copy."}, None, None
+    if reply_to or re.match(r"(?i)^re\s*:", subject) or re.search(r"\b(reply|respond|response|that email|that mail)\b", intent):
+        if kind != "message" or not selected or (reply_to and selected != reply_to):
+            return {"error": "Open the original message first. No standalone draft was created."}, None, None
+        reply_to = selected
     ws = getattr(engine, "workspace", None)
     if ws is None:
         gate = getattr(engine, "google_gate", None)
@@ -377,6 +511,11 @@ async def gmail_draft_create(engine, args: dict | None = None) -> tuple[dict, di
         return {"status": "cancelled", "reason": str(exc)}, None, None
     except (Unresolved, GoogleError, McpError) as exc:
         return {"status": "error", "error": str(exc)}, None, None
+    if reply_to and getattr(engine, "_reply_thread", None) and saved.get("thread_id") != engine._reply_thread:
+        return {"error": "Gmail did not confirm the original thread. Check Drafts before retrying."}, None, None
+    if not saved.get("id"):
+        return {"error": "No draft ID returned. Check Gmail before retrying."}, None, None
+    _mail_ref(engine, pid, "draft", saved["id"])
     card = {
         "title": "Gmail Draft Saved",
         "subtitle": f"To: {', '.join(to_list)}",
@@ -518,7 +657,7 @@ SCHEMAS: list[dict] = [
 # ---- Workspace writes: each one asks the driver to confirm out loud (T2) before Google is called ----
 
 WRITE_TOOLS = ("calendar_event_create", "calendar_event_update", "calendar_event_delete",
-               "tasks_create", "tasks_complete", "gmail_send", "gmail_reply")
+               "tasks_create", "tasks_complete", "gmail_send", "gmail_reply", "gmail_draft_update")
 _WRITE_SERVICE = {"calendar": "calendar", "tasks": "tasks", "gmail": "gmail"}
 _PARK_TTL_S = 900.0
 _parked: dict[str, asyncio.Task] = {}
@@ -599,6 +738,9 @@ async def _write_call(engine, service: str, preferred: tuple[str, ...], candidat
             return {"status": "error", "error": f"{service} does not offer that action.",
                     "available_tools": [s.get("name") for s in specs if isinstance(s, dict)]}
         args = _fit_args(spec, candidates)
+        if service == "gmail" and card.get("action") == "reply_email":
+            if not any(args.get(k) for k in ("replyToMessageId", "replyThreadId", "messageId", "threadId")):
+                return {"status": "error", "error": "Gmail cannot attach the reply to this conversation."}
         if args_hook:
             args = args_hook(spec, args)
         res = await gated_call(mcp, gate, pid, service, str(spec["name"]), args, card,
@@ -664,6 +806,7 @@ async def calendar_event_create(engine, a: dict | None = None):
             return problem, None, None
     cand = {"summary": summary, "startTime": start.isoformat(), "endTime": end.isoformat(),
             "timeZone": _tz_name(engine), "attendees": [{"email": e} for e in people],
+            "addGoogleMeetUrl": bool(a.get("meet")),
             "addGoogleMeet": bool(a.get("meet")), "createMeetLink": bool(a.get("meet")),
             "reminderMinutes": a.get("reminder_min"), "reminders": (
                 {"useDefault": False, "overrides": [{"method": "popup", "minutes": int(a["reminder_min"])}]}
@@ -725,14 +868,71 @@ async def tasks_complete(engine, a: dict | None = None):
                              park_key=str(a["task_id"])), None, None
 
 
+async def _send_selected_draft(engine, pid, key):
+    """Foreground only. Never park or reconstruct a send from model-supplied fields."""
+    mcp = engine.google_mcp
+    gate = getattr(engine, "google_gate", None)
+    if (not key or not gate or _mail_ref(engine, pid) != ("draft", key)
+            or not engine.google.service_enabled(pid, "gmail")):
+        return {"error": "Open the specific draft before sending."}
+
+    async def snapshot():
+        res = await mcp.call_tool("gmail", "get_draft", {"draftId": key, "messageFormat": "PLAIN_TEXT"}, pid=pid)
+        if isinstance(res, InputRequired) or res.is_error:
+            return None
+        data = payload(res)
+        if data.get("id") == key and data.get("toRecipients") and _active_pid(engine) == pid:
+            return data
+
+    try:
+        specs = await mcp.list_tools("gmail", pid=pid)
+        field = next(((s["name"], k) for s in specs if s.get("name") in ("send_message", "send_draft")
+                      for k in ("draftId", "id") if (k == "draftId" or s["name"] == "send_draft")
+                      and k in s.get("inputSchema", {}).get("properties", {})), None)
+        draft = await snapshot() if field else None
+        if not draft:
+            return {"error": "I couldn't verify the saved draft or sending capability."}
+        targets = []
+        for group in ("toRecipients", "ccRecipients", "bccRecipients"):
+            for item in draft.get(group) or []:
+                address = mailbox(item)
+                if not address:
+                    return {"error": "Check the recipients in Gmail before sending."}
+                targets.append(address)
+        card = {"action": "send_email", "service": "gmail", "tool": field[0],
+                "target": ", ".join(targets), "title": draft.get("subject") or "Untitled",
+                "details": (draft.get("plaintextBody") or "")[:160]}
+        if not targets or not await gate.confirm(card):
+            gate.audit("send_email", "gmail", pid, False)
+            return {"status": "cancelled"}
+        if (await snapshot() != draft or _mail_ref(engine, pid) != ("draft", key)
+                or not engine.google.service_enabled(pid, "gmail")):
+            gate.audit("send_email", "gmail", pid, False)
+            return {"error": "The draft or selection changed. Please review it again."}
+        _mail_ref(engine, pid, "list", "")
+        sent = await gated_call(mcp, gate, pid, "gmail", field[0], {field[1]: key}, card, pre_approved=True)
+        result = payload(sent)
+        if result.get("id") or result.get("messageId"):
+            return {"status": "done", "service": "gmail", "id": result.get("id") or result["messageId"]}
+    except (GoogleError, McpError, TimeoutError, Declined):
+        pass
+    return {"error": "I couldn't confirm delivery. Check Sent before retrying."}
+
+
 async def _mail(engine, a: dict, *, reply: bool):
     mcp, pid = getattr(engine, "google_mcp", None), _active_pid(engine)
     if mcp is None or not pid:
         return {"status": "error", "error": "Google Workspace is not initialized."}, None, None
+    if re.search(r"\bdrafts?\b", _mail_intent(engine)) and not re.search(r"^(?:please )?send\b", _mail_intent(engine)):
+        return {"error": "Draft only. Use the draft tools. Nothing was sent."}, None, None
     cand: dict[str, Any] = {"subject": str(a.get("subject") or "").strip(), "body": str(a.get("body") or "")}
-    if a.get("draft_id") and not reply:
-        cand = {"draftId": a["draft_id"], "id": a["draft_id"]}
-        target, title = "saved draft", "Send draft"
+    intent = _mail_intent(engine).strip()
+    if (a.get("draft_id") or re.search(r"\bdrafts?\b", intent)
+            or (_mail_ref(engine, pid)[0] == "draft" and re.fullmatch(r"(?:please )?send it(?: now)?[.!?]*", intent))):
+        if reply or not re.fullmatch(r"(?:please )?send (?:it|(?:the |my |this |that )?(?:saved )?draft)(?: now)?[.!?]*", intent):
+            return {"error": "To send the selected draft, say send the draft."}, None, None
+        key = a.get("draft_id") or _mail_ref(engine, pid)[1]
+        return await _send_selected_draft(engine, pid, key), None, None
     else:
         try:
             to = await resolve_recipients(mcp, pid, a.get("to"), field_name="to") if a.get("to") else []
@@ -746,7 +946,8 @@ async def _mail(engine, a: dict, *, reply: bool):
             if not a.get("message_id") and not a.get("thread_id"):
                 return {"status": "error", "error": "I need the message to reply to."}, None, None
             cand.update(messageId=a.get("message_id"), threadId=a.get("thread_id"),
-                        replyToMessageId=a.get("message_id"))
+                        replyToMessageId=a.get("message_id"),
+                        replyThreadId=None if a.get("message_id") else a.get("thread_id"))
         elif not to:
             return {"status": "error", "error": "I need at least one recipient."}, None, None
         cand["to"] = to
@@ -755,7 +956,7 @@ async def _mail(engine, a: dict, *, reply: bool):
     card = {"action": "reply_email" if reply else "send_email", "target": target, "title": title,
             "details": (str(cand.get("body") or "")[:80] + "…") if cand.get("body") else "Will be sent now"}
     names = ("reply", "reply_to_message", "send_message", "send_email") if reply else (
-        ("send_draft",) if a.get("draft_id") else ("send_message", "send_email", "send_gmail_message"))
+        "send_message", "send_email", "send_gmail_message")
     return await _write_call(engine, "gmail", names, cand, card, park_key=title), None, None
 
 
@@ -773,7 +974,11 @@ def _fn(name: str, desc: str, props: dict, required: list[str] | None = None) ->
 
 
 _S, _I = {"type": "string"}, {"type": "integer"}
+SCHEMAS.append(_fn("gmail_draft_read", "Read selected Gmail draft body, or list drafts by query.",
+                   {"draft_id": _S, "query": _S}))
 WRITE_SCHEMAS = [
+    _fn("gmail_draft_update", "Edit selected draft in place after confirmation. Only changed fields. Never sends.",
+        {"draft_id": _S, "subject": _S, "body": _S}),
     _fn("calendar_event_create", "Create a Google Calendar event after the driver says yes out loud. start is ISO 8601 or "
         "'tomorrow 10am'. Attendees are names or emails; a name matching several contacts returns choices to read out.",
         {"summary": _S, "start": _S, "duration_min": _I, "end": _S,
@@ -834,15 +1039,17 @@ def install(engine) -> bool:
         "tasks_list_read": _tasks,
         "contacts_read": _contacts,
         "gmail_draft_create": _draft,
+        "gmail_draft_read": lambda **kw: gmail_draft_read(engine, kw),
         **{n: (lambda fn: (lambda **kw: fn(engine, kw)))(globals()[n]) for n in WRITE_TOOLS},
     }
 
+    engine.mail_body_request = lambda text: mail_body_request(engine, text)
     if hasattr(tools, "extend"):
         existing = {
             ((s.get("function") or {}).get("name") if isinstance(s, dict) else None)
             for s in (getattr(tools, "schemas", None) or ())
         }
-        if "contacts_read" in existing and "gmail_draft_create" in existing and "gmail_inbox_read" in existing and "gmail_send" in existing:
+        if set(methods).issubset(existing):
             return True
         missing_schemas = [s for s in [*SCHEMAS, *WRITE_SCHEMAS] if (s.get("function") or {}).get("name") not in existing]
         missing_methods = {k: v for k, v in methods.items() if k not in existing}
@@ -854,6 +1061,8 @@ def install(engine) -> bool:
             "tasks_list_read": "Checking Google Tasks",
             "contacts_read": "Checking Google Contacts",
             "gmail_draft_create": "Creating Gmail draft",
+            "gmail_draft_read": "Reading draft",
+            "gmail_draft_update": "Editing draft",
             **WRITE_CAPTIONS,
         }
         tools.extend(
@@ -873,7 +1082,7 @@ def install(engine) -> bool:
     extra = getattr(engine, "system_extra", None)
     hint = ("For Gmail inbox, Calendar agenda, Drive files/Docs, Tasks, or Contacts, call gmail_inbox_read, "
             "calendar_agenda_read, drive_files_read, tasks_list_read, or contacts_read (or workspace_connectors_status). "
-            "For Gmail drafts with To/CC/BCC (email or Contact names), call gmail_draft_create. Never claim you cannot read inbox or contacts. To create, change or delete calendar events, make reminders or tasks, or send or reply to email, call calendar_event_create/update/delete, tasks_create/complete, gmail_send or gmail_reply; each asks the driver to confirm out loud.")
+            "For reply drafts first open the exact original via gmail_inbox_read(message_id), then gmail_draft_create with reply_to_message_id. Never send a draft request. Read back via gmail_draft_read and edit via gmail_draft_update. Never claim you cannot read inbox or contacts. To create, change or delete calendar events, make reminders or tasks, or send or reply to email, call calendar_event_create/update/delete, tasks_create/complete, gmail_send or gmail_reply; each asks the driver to confirm out loud.")
     if isinstance(extra, list) and hint not in extra:
         extra.append(hint)
     return True

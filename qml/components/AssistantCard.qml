@@ -391,29 +391,37 @@ GlassPanel {
                         visible: root.rows.length > 0 && !(root.jobRunning && root.topics.length > 0)
                         Layout.fillWidth: true
                         Layout.preferredHeight: root.hero ? Math.max(196, implicitHeight) : implicitHeight
-                        implicitHeight: rowsCol.implicitHeight + 12
+                        implicitHeight: 46 * Math.min(root.rows.length, 4) + 12
                         radius: Theme.radiusInset
                         color: Theme.glassInset
                         border.width: 1; border.color: Theme.hairline
-                        Column {
-                            id: rowsCol
-                            anchors.left: parent.left; anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            Repeater {
-                                model: root.rows.slice(0, 4)
-                                InfoRow {
-                                    width: rowsCol.width; height: 46
-                                    icon: modelData.icon || "sparkle"; label: modelData.label || ""
-                                    value: modelData.value || ""
-                                    plain: root.jobCard
-                                    iconColor: root.rowTint(modelData.tint || "")
-                                    divider: index < Math.min(root.rows.length, 4) - 1
-                                    opacity: root.rich ? 1 : 0
-                                    Behavior on opacity { SequentialAnimation {
-                                        PauseAnimation { duration: root.rich ? 160 + index * 80 : 0 }
-                                        NumberAnimation { duration: Theme.durMed } } }
-                                }
+                        ListView {
+                            id: rowsList
+                            objectName: "resultRows"
+                            anchors.fill: parent; anchors.margins: 6
+                            clip: true
+                            readonly property bool movingCar: typeof assistant !== "undefined" && !!(assistant && assistant.isDriving)
+                            interactive: !movingCar && contentHeight > height
+                            model: movingCar ? root.rows.slice(0, 4) : root.rows
+                            boundsBehavior: Flickable.StopAtBounds
+                            onModelChanged: positionViewAtBeginning()
+                            delegate: InfoRow {
+                                width: rowsList.width; height: 46
+                                icon: modelData.icon || "sparkle"; label: modelData.label || ""
+                                value: modelData.value || ""
+                                plain: root.jobCard || root.card.kind === "contacts"
+                                iconColor: root.rowTint(modelData.tint || "")
+                                divider: index < rowsList.count - 1
+                                opacity: root.rich ? 1 : 0
+                                Behavior on opacity { NumberAnimation { duration: Theme.durMed } }
                             }
+                        }
+                        Rectangle {
+                            visible: rowsList.interactive
+                            width: 4; radius: 2; color: Theme.textDim
+                            x: parent.width - 9
+                            y: 6 + rowsList.height * rowsList.visibleArea.yPosition
+                            height: rowsList.height * rowsList.visibleArea.heightRatio
                         }
                     }
                 }

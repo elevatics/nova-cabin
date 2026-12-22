@@ -27,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="print what would change, change nothing")
     sub.add_parser("update", help="re-run setup with the paired Pi's settings")
     cp = sub.add_parser("check", help="full health check; exit 1 on any failure")
+    cp.add_argument("--no-frame", action="store_true", help="skip camera capture")
     cp.add_argument("--json", action="store_true", help="print the checks as JSON")
     sub.add_parser("status", help="one-screen summary of the paired Pi")
     sub.add_parser("start", help="start the peripheral service")
@@ -44,6 +45,9 @@ def _repo_root() -> Path:
 
 
 def _setup(args, prof, *, env_file: Path, update: bool) -> int:
+    import os
+    import time
+
     from cabin.pihost.setup import SetupOptions, run_setup
     target = args.pi or getattr(args, "target", None) or (prof.ssh_target if prof else None)
     if not target:
@@ -67,7 +71,30 @@ def _setup(args, prof, *, env_file: Path, update: bool) -> int:
         via=getattr(args, "via", None), yes=getattr(args, "yes", False),
         no_root=getattr(args, "no_root", False) or update,
         skip_hub=getattr(args, "skip_hub", False), dry_run=getattr(args, "dry_run", False))
-    return run_setup(opts)
+    from cabin.cli import _paths
+
+    log_dir = _paths(env_file)["logs"]
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(log_dir, 0o700)
+    setup_log = log_dir / f"pi-setup-{time.strftime('%Y%m%d-%H%M%S')}.log"
+
+    from cabin.telemetry.redact import scrub_text
+    setup_log = setup_log.with_name(f"{setup_log.stem}-{os.getpid()}-{time.time_ns()}.log")
+    setup_log.touch(mode=0o600, exist_ok=False)
+
+    def out(line: str) -> None:
+        line = scrub_text(line)
+        print(line)
+        with setup_log.open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+        os.chmod(setup_log, 0o600)
+
+    try:
+        rc = run_setup(opts, out=out)
+        out(f"setup_exit={rc}")
+        return rc
+    finally:
+        os.chmod(setup_log, 0o600)
 
 
 def _uptime(stamp: str, now: float | None = None) -> str:
@@ -174,6 +201,6 @@ def _main(argv: list[str], *, env_file: Path) -> int:
     if args.cmd == "status":
         return _status(prof, remote, env_file=env_file)
     from cabin.pihost import check as checks
-    results = checks.run_checks(prof, remote, env_file=env_file)
+    results = checks.run_checks(prof, remote, env_file=env_file, capture_frame=not args.no_frame)
     print(checks.to_json(results) if args.json else checks.render(results))
     return checks.exit_code(results)

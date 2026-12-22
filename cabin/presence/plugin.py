@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -182,6 +183,55 @@ def _save_interval(engine, minutes: int) -> None:
         log.debug("failed to save presence interval", exc_info=True)
 
 
+async def _greeting_name(engine, monitor) -> str:
+    uid = monitor.greeting_match()
+    if not uid:
+        return ""
+    sheet = getattr(engine, "driver_sheet", None)
+    consent = getattr(sheet, "consent", None)
+    if not consent or not await asyncio.to_thread(consent.get, "face"):
+        return ""
+    info = monitor.info()
+    if info["state"] == "driver":
+        name = info["name"]
+    elif info["state"] == "unknown":
+        lookup = getattr(sheet, "greeting_name", None)
+        name = await asyncio.to_thread(lookup, uid) if lookup else ""
+    else:
+        return ""
+    if not name or monitor.greeting_match() != uid or monitor.state != info["state"]:
+        return ""
+    if not all(c.isalpha() or c in " .'-" for c in name):
+        return ""
+    return name
+
+
+async def greet(engine, monitor, text: str) -> bool:
+    words = " ".join(re.findall(r"\w+", text.casefold()))
+    words = words.removeprefix("nova ")
+    question = re.search(r"(?:^| )(?:can you recogni[sz]e me|do you recogni[sz]e me|do you know who i am)$", words)
+    greeting = words[:question.start()].strip() if question else words
+    match = re.fullmatch(r"(?:(?:hello|hey|hi)(?: there)? )?(good morning|good afternoon|good evening|hello|hi|hey)(?: there)?", greeting)
+    if not match and (not question or greeting):
+        return False
+    name = await _greeting_name(engine, monitor)
+    if name:
+        line = f"{match[1].capitalize()}, {name}." if match else f"Yes, I recognize you, {name}."
+    elif question:
+        line = "I can't confirm who you are right now."
+    else:
+        return False
+    engine.emit("reply", line)
+    q = asyncio.Queue()
+    q.put_nowait(line)
+    q.put_nowait(None)
+    try:
+        await engine._speak_loop(q)
+    except Exception:
+        log.exception("could not speak greeting")
+    return True
+
+
 def install(engine) -> None:
     events = getattr(engine, "events", None)
     supervisor = getattr(engine, "supervisor", None)
@@ -207,6 +257,10 @@ def install(engine) -> None:
         extra = engine.system_extra
         extra[:] = [t for t in extra if not t.startswith(LINE_PREFIX)]
         line = prompt_line(info)
+        if info["state"] in ("driver", "someone") and info.get("name"):
+            line = LINE_PREFIX + "verified occupant present."
+        if info["state"] == "unknown" and mon.greeting_match():
+            line = LINE_PREFIX + "enrolled face present, no linked driver session."
         if line:
             extra.append(line)
 
@@ -224,6 +278,8 @@ def install(engine) -> None:
                               recheck_min=minutes, on_change=publish, stats=face_present.stats)
     holder["monitor"] = monitor
     engine.presence = monitor
+    if hasattr(engine, "intercepts"):
+        engine.intercepts.append(lambda text: greet(engine, monitor, text))
 
     async def run() -> None:
         tracker = getattr(engine, "face_tracker", None)

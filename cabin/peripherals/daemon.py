@@ -136,7 +136,7 @@ def parse_gpsd_line(raw: str) -> dict[str, Any] | None:
         lon = doc.get("lon")
         if mode >= 2 and lat is not None and lon is not None:
             speed = doc.get("speed")
-            speed_kmh = round(float(speed) * 3.6, 2) if speed is not None else 0.0
+            speed_kmh = round(float(speed) * 3.6, 2) if speed is not None else None
             track = doc.get("track")
             heading_deg = float(track) if track is not None else None
             eph = doc.get("eph")
@@ -235,6 +235,8 @@ class LocalPeripheralProvider:
         }
 
         self._cam_lock = threading.Lock()
+        self._push_owner = None
+        self._push_latest = None
         self._cap: Any = None
         self._cap_source: str | int | None = None
         self._cap_last_used = 0.0
@@ -243,6 +245,7 @@ class LocalPeripheralProvider:
         self._faceid_calls = 0
         self._faceid_last_ms: float | None = None
         self._cap_pinned = False
+        self._cap_stopped = False
         self._faceid_last_probe_at: float | None = None
 
         self._gps_thread: threading.Thread | None = None
@@ -329,6 +332,8 @@ class LocalPeripheralProvider:
         return self.camera_index
 
     def _open_capture_unlocked(self) -> Any:
+        if self._stop.is_set() or self._cap_stopped:
+            return None
         if self._cap is not None and self._cap.isOpened():
             return self._cap
         if self._cap is not None:
@@ -406,7 +411,9 @@ class LocalPeripheralProvider:
     def close(self) -> None:
         self._stop.set()
         with self._cam_lock:
+            self._push_owner = self._push_latest = None
             self._cap_pinned = False
+            self._cap_stopped = True
             if self._cap is not None:
                 with suppress(Exception):
                     self._cap.release()
@@ -704,6 +711,7 @@ class LocalPeripheralProvider:
 
     def camera_start(self) -> dict[str, Any]:
         with self._cam_lock:
+            self._cap_stopped = False
             cap = self._open_capture_unlocked()
             if cap is None:
                 return {"ok": False, "active": False, "source": ""}
@@ -715,9 +723,56 @@ class LocalPeripheralProvider:
                 cap.read()
             return {"ok": True, "active": True, "source": str(self._cap_source)}
 
+    def push_start(self, owner, width, height, fps, preview=False):
+        import cv2
+        with self._cam_lock:
+            if self._stop.is_set() or (preview and self._cap_stopped) or self._push_owner not in (None, owner):
+                return False
+            self._cap_stopped = False
+            cap = self._open_capture_unlocked()
+            if cap is None:
+                return False
+            self._push_owner = owner
+            self._push_latest = None
+            for key, value in ((cv2.CAP_PROP_FOURCC, _FOURCC_MJPG),
+                               (cv2.CAP_PROP_FRAME_WIDTH, width), (cv2.CAP_PROP_FRAME_HEIGHT, height),
+                               (cv2.CAP_PROP_FPS, fps), (cv2.CAP_PROP_BUFFERSIZE, 1),
+                               (cv2.CAP_PROP_CONVERT_RGB, 0)):
+                if not cap.set(key, value):
+                    return False
+            return int(cap.get(cv2.CAP_PROP_FOURCC)) == _FOURCC_MJPG
+
+    def push_frame(self, owner):
+        with self._cam_lock:
+            if self._push_owner is not owner or self._cap is None or self._stop.is_set():
+                return None
+            ok, frame = self._cap.read()
+            if not ok:
+                return None
+            data = frame.tobytes()
+            end = data.rfind(b"\xff\xd9")
+            if not data.startswith(b"\xff\xd8") or end < 2:
+                return None
+            self._push_latest = data[:end+2]
+            self._cap_last_used = self._cap_last_frame_mono = time.monotonic()
+            self._cap_frames_served += 1
+            return self._push_latest
+
+    def push_close(self, owner):
+        with self._cam_lock:
+            if self._push_owner is not owner:
+                return
+            self._push_owner = self._push_latest = None
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+            self._cap_stopped = not self._cap_pinned
+
     def camera_stop(self) -> dict[str, Any]:
         with self._cam_lock:
+            self._push_owner = self._push_latest = None
             self._cap_pinned = False
+            self._cap_stopped = True
             if self._cap is not None:
                 with suppress(Exception):
                     self._cap.release()
@@ -732,6 +787,8 @@ class LocalPeripheralProvider:
                 return None
             cv2 = None  # type: ignore[assignment]
         with self._cam_lock:
+            if self._push_owner is not None:
+                return self._push_latest
             cap = self._open_capture_unlocked()
             if cap is None:
                 return None
@@ -952,6 +1009,55 @@ def create_app(
         if not frame:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         return Response(content=frame, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+
+    @app.websocket("/ws/camera")
+    async def ws_camera(ws: WebSocket):
+        if await check_ws(ws) is None:
+            return
+        await ws.accept()
+        owner = object()
+        active = False
+        command = asyncio.create_task(ws.receive_json())
+        try:
+            while True:
+                if not active or command.done():
+                    msg = await command
+                    op = msg.get("type")
+                    if op == "clock" and not active:
+                        await ws.send_json({"type": "clock", "now": time.time_ns()})
+                        command = asyncio.create_task(ws.receive_json())
+                        continue
+                    if op in ("stop", "mute"):
+                        await asyncio.to_thread(provider.push_close, owner)
+                        await ws.send_json({"type": "stopped"})
+                        return
+                    if op not in ("start", "set_profile") or (op == "set_profile" and not active):
+                        await ws.close(code=4400)
+                        return
+                    w, h, fps = msg.get("width", 640), msg.get("height", 480), msg.get("fps", 30)
+                    if (w, h) not in ((640, 480), (1280, 720)) or fps not in (15, 30):
+                        await ws.close(code=4400)
+                        return
+                    active = await asyncio.to_thread(provider.push_start, owner, w, h, fps, msg.get("preview") is True or op == "set_profile")
+                    if not active:
+                        await ws.close(code=1013)
+                        return
+                    await ws.send_json({"type": "started", "width": w, "height": h, "fps": fps})
+                    command = asyncio.create_task(ws.receive_json())
+                jpg = await asyncio.to_thread(provider.push_frame, owner)
+                if not jpg:
+                    await ws.close(code=1011)
+                    return
+                if not command.done():
+                    if msg.get("timing") is True:
+                        await ws.send_json({"type": "frame", "sent_ns": time.time_ns()})
+                    await asyncio.wait_for(ws.send_bytes(jpg), 2)
+        except (WebSocketDisconnect, TimeoutError):
+            pass
+        finally:
+            command.cancel()
+            await asyncio.gather(command, return_exceptions=True)
+            await asyncio.to_thread(provider.push_close, owner)
 
     @app.get("/api/camera/frame")
     async def camera_frame(request: Request, format: str = "jpeg", max_w: str | None = None, q: str | None = None):

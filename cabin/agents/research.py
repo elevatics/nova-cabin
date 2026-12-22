@@ -341,7 +341,7 @@ class ResearchAgent(Agent):
                 async for kind, val in client.stream(messages):
                     if kind == "text":
                         parts.append(val)
-            await asyncio.wait_for(_collect(), 15.0)
+            await asyncio.wait_for(_collect(), self.engine.cfg.num("RESEARCH_SYNTH_TIMEOUT_S", 90))
             m = re.search(r"\{.*\}", "".join(parts), re.DOTALL)
             parsed = json.loads(m.group(0)) if m else None
         except Exception as e:                                       # noqa: BLE001

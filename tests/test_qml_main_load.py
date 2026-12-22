@@ -124,3 +124,57 @@ def test_dock_camera_key_opens_the_panel_and_paints_a_frame():
         engine.rootObjects()[0].deleteLater()
         engine.collectGarbage()
         QCoreApplication.processEvents()
+
+
+def test_vehicle_grid_tracks_focused_control_on_live_updates():
+    from cabin.vehicle_domains import domain_snapshot
+    warnings = []
+    app, engine, ctrl, bridge = _load(warnings)
+    root = engine.rootObjects()[0]
+    try:
+        for domain, key, actual in [("Window", "sunroof", 100), ("Window", "sunroof", 30),
+                                    ("Side Mirror", "left_mirror", "folded"),
+                                    ("Side Mirror", "right_mirror", "folded")]:
+            groups = domain_snapshot({"sunroofPct": actual if domain == "Window" else 30,
+                                      "simulation": {"left_mirror": "folded", "right_mirror": actual}})
+            ctrl.apply("vehicle_panel", {"open": True, "domains": groups,
+                                         "focusDomain": domain, "focusAction": key})
+            app.processEvents()
+            grid = root.findChild(QObject, "vehicleFeatures")
+            assert grid is not None
+            model = grid.property("model")
+            if hasattr(model, "toVariant"):
+                model = model.toVariant()
+            assert next(f for f in model if f["action"] == key)["value"] == actual
+        assert not warnings
+    finally:
+        root.deleteLater()
+        engine.collectGarbage()
+        QCoreApplication.processEvents()
+
+
+def test_voice_preview_closes_once_even_with_refresh():
+    from PySide6.QtTest import QTest
+    from cabin.vehicle_domains import domain_snapshot
+
+    warnings = []
+    app, engine, ctrl, bridge = _load(warnings)
+    root = engine.rootObjects()[0]
+    actions = []
+    ctrl.actionTriggered.connect(lambda key, payload: actions.append((key, payload)))
+    try:
+        panel = dict(open=True, domains=domain_snapshot({"simulation": {"right_indicator": True}}),
+                     preview=True, previewId=3, focusDomain="Turn Signal", focusAction="right_indicator")
+        ctrl.apply("vehicle_panel", panel)
+        QTest.qWait(1100)
+        ctrl.apply("vehicle_panel", dict(panel, parked=True))
+        assert not actions
+        QTest.qWait(1150)
+        assert actions == [("vss_panel_toggle", {"open": False, "previewId": 3})]
+        ctrl.apply("vehicle_panel", {"open": False})
+        app.processEvents()
+        assert not warnings
+    finally:
+        root.deleteLater()
+        engine.collectGarbage()
+        QCoreApplication.processEvents()

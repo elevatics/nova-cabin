@@ -26,6 +26,7 @@
         "vss_get_signals",
         "vss_diagnostics",
         "vss_set_hvac",
+        "vss_set_feature",
         "vss_set_aperture",
         "vss_set_lights",
         "vss_set_media",
@@ -50,6 +51,7 @@
       "tools": [
         "workspace_connectors_status",
         "gmail_inbox_read",
+        "gmail_draft_read",
         "calendar_agenda_read",
         "drive_files_read",
         "tasks_list_read",
@@ -97,6 +99,7 @@
         "gmail_send",
         "gmail_reply",
         "gmail_draft_create",
+        "gmail_draft_update",
         "contacts_read"
       ]
     }

@@ -192,6 +192,7 @@ class NavControllerPlane:
             "duration": _fmt_duration(rt.duration_s),
             "distance": _fmt_distance(rt.distance_m),
             "next_maneuver": next_man,
+            "modifier": str((first_step.get("maneuver") or {}).get("modifier") or ""),
             "road_name": road_name,
             "lanes": [],
             "route": rt.coords,

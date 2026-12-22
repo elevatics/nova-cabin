@@ -163,13 +163,18 @@ class FaceEnroll:
     def _failure_text(self, st: dict) -> str:
         """The service's failure message, with a face owned by another profile named after that profile."""
         error = st.get("error") or "Face enrollment failed."
+        if error.startswith("Face enrollment failed (Spoof") or error == "Face enrollment failed (TooManySpoofs).":
+            hint = "Look at the camera and try again."
+            if self.profiles:
+                hint = "If you already have a profile, use Re-enroll."
+            return f"The camera could not verify a live face. {hint}"
         if error != OTHER_PROFILE_ERROR:
             return error
         owners = [p for p in self.profiles if p.get("id") != st.get("profile_id")]
         names = [str(p.get("name") or "").strip() for p in owners]
         if len(owners) == 1 and names[0]:
-            return f"This face is already enrolled as {names[0]}. Use Re-enroll on {names[0]}'s profile instead."
-        return "This face is already enrolled on another profile here. Re-enroll that profile instead."
+            return f"This face already matches {names[0]}. Use Re-enroll on that profile."
+        return "This face already matches an existing profile. Use Re-enroll on that profile."
 
     def _emit(self) -> None:
         st = self.state()

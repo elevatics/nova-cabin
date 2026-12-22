@@ -35,6 +35,9 @@ def install(engine) -> None:
             cue.observe(value)
         if key == "gps":
             live.on_gps(value)
+            vss = getattr(engine, "vss", None)
+            if vss is not None and (getattr(vss, "panel_open", False) or getattr(getattr(vss, "dispatch", None), "subscribed", False)):
+                vss.refresh_panel()
             orch = getattr(engine, "orchestrator", None)
             if orch is not None and isinstance(value, dict):
                 orch.events.publish_gps(value)

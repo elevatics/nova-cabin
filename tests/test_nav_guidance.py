@@ -75,6 +75,9 @@ def test_cue_spoken_at_distance():
     assert eng.cues == ["In 200 metres, turn right"]
     nav = [v for k, v in eng.events if k == "nav"]
     assert nav and nav[-1]["next_maneuver"]
+    assert nav[0]["route_started"] and nav[0]["modifier"] == "right"
+    assert len(nav[0]["maneuver"]["points"]) == 3
+    assert nav[0]["turn_distance"] and "route_started" not in nav[-1]
 
 
 def test_offroute_triggers_single_reroute():

@@ -10,7 +10,7 @@ Item {
     readonly property var answerObjects: root.answer.objects || []
     readonly property string driverName: {
         var p = root.presence
-        return ((p.state === "driver" || p.state === "someone") && p.name) ? String(p.name) : ""
+        return (!root.cameraOff && p.state === "driver" && p.name) ? String(p.name) : ""
     }
     readonly property bool cameraOff: root.presence.camera_on === undefined ? root.presence.camera === false
                                                                           : root.presence.camera_on === false
@@ -19,6 +19,37 @@ Item {
     property int frameSeq: 0
     property real fps: 0
     property int frameAgeMs: -1
+    property bool scanning: false
+    property var tracks: []
+    property var trail: []
+    Timer {
+        id: snapshotLifetime
+        interval: 1500
+    }
+    onAnswerChanged: {
+        if (!scanning && answer.objects && answer.objects.length) snapshotLifetime.restart()
+        else snapshotLifetime.stop()
+    }
+    onCameraOffChanged: if (cameraOff) {
+        snapshotLifetime.stop()
+        preview.source = ""
+        if (!scanning && cabinCam.open) stopLive()
+    }
+    readonly property bool canScan: visible && cabinCam.open && !cameraOff && !assistant.isDriving
+    onCanScanChanged: if (!canScan && scanning) stopLive()
+    function stopLive() {
+        scanning = false
+        tracks = []
+        trail = []
+        cabinCam.stopScan()
+    }
+    Timer {
+        interval: 500
+        running: root.scanning && root.canScan
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: if (!cabinCam.busy) cabinCam.scan()
+    }
 
     readonly property var chips: [
         { key: "rear_seat", label: "Rear Seat" },
@@ -97,12 +128,13 @@ Item {
                     }
                     Timer {
                         objectName: "frameTimer"
-                        interval: 100
+                        interval: 33
                         running: root.visible && cabinCam.open && !root.cameraOff
                         repeat: true
                         triggeredOnStart: true
                         onTriggered: {
                             var id = cabinCam.frameId()
+                            if (root.scanning) root.tracks = cabinCam.trackedObjects()
                             if (id !== root.frameSeq) { root.frameSeq = id; preview.source = "image://cabincam/" + id }
                         }
                     }
@@ -114,6 +146,7 @@ Item {
                         triggeredOnStart: true
                         onTriggered: {
                             var s = cabinCam.previewStats()
+                            root.trail = root.scanning ? (s.trail || []) : []
                             root.fps = s.fps
                             root.frameAgeMs = s.ageMs
                         }
@@ -123,15 +156,16 @@ Item {
                     Item {
                         id: boxLayer
                         objectName: "boxLayer"
-                        visible: !root.cameraOff && !cabinCam.busy && preview.status === Image.Ready
+                        visible: !root.cameraOff && (root.scanning ? root.frameAgeMs >= 0 && root.frameAgeMs < 750 : !cabinCam.busy)
+                                 && preview.status === Image.Ready
                         x: Math.round((preview.width - preview.paintedWidth) / 2)
                         y: Math.round((preview.height - preview.paintedHeight) / 2)
                         width: preview.paintedWidth
                         height: preview.paintedHeight
 
                         Repeater {
-                            model: root.answerObjects
-                            Rectangle {
+                            model: root.scanning ? root.tracks : snapshotLifetime.running ? root.answerObjects : []
+                            Item {
                                 id: box
                                 required property int index
                                 required property var modelData
@@ -142,30 +176,100 @@ Item {
                                 y: b[1] * boxLayer.height
                                 width: (b[2] - b[0]) * boxLayer.width
                                 height: (b[3] - b[1]) * boxLayer.height
-                                radius: 10
-                                color: Qt.rgba(tone.r, tone.g, tone.b, 0.08)
-                                border.width: 2; border.color: tone
-
+                                Repeater {
+                                    model: box.modelData.eyes || []
+                                    Rectangle {
+                                        required property var modelData
+                                        width: 8; height: 8; radius: 4
+                                        x: modelData[0] * box.width - 4
+                                        y: modelData[1] * box.height - 4
+                                        color: "transparent"; border.color: box.tone; border.width: 2
+                                    }
+                                }
+                                readonly property real arm: Math.min(24, width * 0.3, height * 0.3)
+                                readonly property bool rightSide: x + width / 2 < boxLayer.width / 2
+                                Repeater {
+                                    model: 4
+                                    Item {
+                                        required property int index
+                                        width: box.arm; height: box.arm
+                                        x: index % 2 ? box.width - width : 0
+                                        y: index >= 2 ? box.height - height : 0
+                                        rotation: [0, 90, 270, 180][index]
+                                        Rectangle { width: parent.width; height: 3; color: box.tone }
+                                        Rectangle { width: 3; height: parent.height; color: box.tone }
+                                    }
+                                }
                                 Rectangle {
-                                    objectName: "boxChip_" + box.index
-                                    readonly property bool above: box.y >= height
-                                    x: 0
-                                    y: above ? -height : 0
-                                    height: 30; width: chipText.implicitWidth + 20
-                                    radius: 8
+                                    objectName: "leader_" + box.index
+                                    x: box.rightSide ? box.width : 0
+                                    y: box.height * 0.65
+                                    readonly property real dx: chip.x + (box.rightSide ? 0 : chip.width) - x
+                                    readonly property real dy: chip.y + chip.height / 2 - y
+                                    width: Math.sqrt(dx * dx + dy * dy)
+                                    height: 1.5
+                                    transformOrigin: Item.Left
+                                    rotation: Math.atan2(dy, dx) * 180 / Math.PI
                                     color: box.tone
+                                }
+                                Rectangle {
+                                    id: chip
+                                    objectName: "boxChip_" + box.index
+                                    readonly property real offset: Math.min(44, boxLayer.width * 0.05)
+                                    x: Math.max(-box.x, Math.min(boxLayer.width - box.x - width,
+                                                box.rightSide ? box.width + offset : -width - offset))
+                                    y: Math.max(-box.y, Math.min(boxLayer.height - box.y - height,
+                                                box.height * 0.65 + (box.index % 2 ? -offset - height : offset)))
+                                    height: 30
+                                    width: Math.min(boxLayer.width, chipText.implicitWidth + 20)
+                                    radius: 5
+                                    color: "#EB081221"
+                                    border.color: box.tone
                                     Text {
                                         id: chipText
                                         anchors.centerIn: parent
-                                        text: box.modelData.label + "  " + Math.round(box.modelData.confidence * 100) + "%"
-                                        font.family: Theme.family; font.pixelSize: 18; font.weight: Font.DemiBold
-                                        color: "#0B1020"
+                                        width: Math.max(0, parent.width - 16)
+                                        elide: Text.ElideRight
+                                        text: String(box.modelData.label).toUpperCase() + (box.modelData.confidence === undefined ? "" : "  " + Math.round(box.modelData.confidence * 100) + "%")
+                                        font.family: Theme.family; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        color: box.tone
                                     }
                                 }
                             }
                         }
                     }
 
+                    Rectangle {
+                        objectName: "itemTrail"
+                        visible: root.scanning && root.canScan
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 18
+                        width: Math.min(parent.width - 36, Math.max(320, trailText.implicitWidth + 40))
+                        height: trailText.implicitHeight + 30
+                        radius: 18
+                        color: "#EE09152E"
+                        border.color: Theme.accentCyan
+                        Column {
+                            id: trailText
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text {
+                                text: "ITEM TRAIL   ·   THIS SCAN ONLY"
+                                font.family: Theme.family; font.pixelSize: 14; font.weight: Font.DemiBold
+                                color: Theme.accentCyan
+                            }
+                            Repeater {
+                                model: root.trail.length ? root.trail : ["Looking for personal items…"]
+                                Text {
+                                    required property string modelData
+                                    text: modelData
+                                    font.family: Theme.family; font.pixelSize: 19
+                                    color: "white"
+                                }
+                            }
+                        }
+                    }
                     // HUD
                     Rectangle {
                         id: hud
@@ -258,10 +362,19 @@ Item {
                             readonly property bool active: cabinCam.busy && cabinCam.activeChip === modelData.key
                             objectName: "chip_" + modelData.key
                             width: Math.floor((rightPane.width - chipGrid.spacing) / 2)
-                            text: active ? "Looking…" : modelData.label
-                            enabled: !cabinCam.busy && (modelData.key !== "scene_scan" || !assistant.isDriving)
+                            text: root.scanning && modelData.key === "scene_scan" ? "Stop Scan"
+                                  : active ? "Looking…" : modelData.label
+                            enabled: (root.scanning || !cabinCam.busy) && (modelData.key !== "scene_scan" || root.canScan)
                             opacity: active ? 1 : (enabled ? 1 : 0.45)
-                            onClicked: cabinCam.ask(modelData.key)
+                            onClicked: {
+                                if (modelData.key === "scene_scan") {
+                                    if (root.scanning) root.stopLive()
+                                    else root.scanning = true
+                                } else {
+                                    if (root.scanning) root.stopLive()
+                                    cabinCam.ask(modelData.key)
+                                }
+                            }
                         }
                     }
                 }
@@ -276,13 +389,13 @@ Item {
                         anchors.fill: parent; anchors.margins: 22; spacing: 12
                         Text {
                             objectName: "cardTitle"
-                            text: cabinCam.busy ? "Looking…" : (root.answer.chip || "Latest answer")
+                            text: root.scanning ? "Live scene" : cabinCam.busy ? "Looking…" : (root.answer.chip || "Latest answer")
                             font.family: Theme.family; font.pixelSize: Theme.fsCaption; color: Theme.textDim
                         }
                         Text {
                             objectName: "cardSummary"
                             width: parent.width
-                            text: cabinCam.busy ? "" : (root.answer.summary || "Tap a question to look around the cabin.")
+                            text: root.answer.summary || (cabinCam.busy || root.scanning ? "Looking…" : "Tap a question to look around the cabin.")
                             wrapMode: Text.WordWrap; maximumLineCount: 4; elide: Text.ElideRight
                             textFormat: Text.PlainText
                             font.family: Theme.familyDisplay; font.pixelSize: Theme.fsLead; color: Theme.text

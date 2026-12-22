@@ -252,3 +252,14 @@ def test_live_map_snaps_from_no_fix_to_stationary_real_fix(monkeypatch):
     })
     assert live._fix["lat"] == 10.9130 and live._fix["lon"] == 78.6969
     assert any(c[0] == "nova_map_follow" for c in live._lib.calls)
+
+
+def test_route_start_without_image_respects_subsequent_dismissal(monkeypatch):
+    monkeypatch.setattr("cabin.nav.live_map.load_library", lambda: None)
+    eng = _engine()
+    live = LiveMap(eng)
+    live.on_nav({"active": True, "route_started": True})
+    assert ("map_open", True) in eng.events
+    live.hide()
+    live.on_nav({"active": True, "distance": "200 m"})
+    assert [v for k, v in eng.events if k == "map_open"] == [True, False]

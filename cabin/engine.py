@@ -34,6 +34,7 @@ import numpy as np
 from driveos.config import LocationConfig
 
 from . import frontend
+from .reply_filter import ReplyFilter
 from .audio import FRAME_MS, TTS_SR, VAD, Microphone, Player, VADConfig, resolve_device, to_pcm16
 from .brain.barge import VERIFY_TIMEOUT_S, is_false_interruption
 from .brain.compound import COMPOUND_HINT, outcome_from, merge_reply
@@ -76,6 +77,12 @@ def frame_level(frame: np.ndarray) -> float:
 
 
 def clean_for_speech(s: str) -> str:
+    # Hide the internal history annotation even during incremental rendering.
+    marker = "(interrupted by the driver)"
+    s = s.replace("…" + marker, "").replace(marker, "")
+    start = s.rfind("(")
+    if start >= 0 and marker.startswith(s[start:]):
+        s = s[:start].removesuffix("…")
     s = re.sub(r"[*_`#>|]", "", s)
     s = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", s)
     s = re.sub(r"https?://\S+", "", s)
@@ -151,6 +158,7 @@ class Engine:
         self._listen_started = 0.0
         self._listen_armed_at = 0.0
         self._heard_speech = False
+        self._tap_has_partial = False
         self._utterance_cut = False
         self._preroll: collections.deque = collections.deque()
         self._clean_active = False             # STT/pre-roll are fed the echo-cancelled stream
@@ -172,6 +180,8 @@ class Engine:
         self.planner = None
         self.memory = None
         self._primer_task: asyncio.Task | None = None
+        self._keepalive_task = None
+        self._ambient_task: asyncio.Task | None = None
         self._sealed_hint: str | None = None
         # shutdown seam: plugins append ``async fn() -> None``; stop() awaits them in reverse order
         self.closers: list[Callable[[], Awaitable[None]]] = []
@@ -195,8 +205,9 @@ class Engine:
                 self.vad.stop()
             self.closers.append(_stop_vad)
         sim = LocationConfig()
+        gasoline = cfg.get("VEHICLE_POWERTRAIN", "gasoline").lower() != "ev" and not cfg.get("KUKSA_DATABROKER_URL", "")
         self.vehicle = Vehicle(
-            name=cfg.get("VEHICLE_NAME", "Model Y"), lat=cfg.num("VEHICLE_LAT", sim.fallback.lat),
+            gasoline=gasoline, name=cfg.get("VEHICLE_NAME", "gasoline car" if gasoline else "battery electric car"), lat=cfg.num("VEHICLE_LAT", sim.fallback.lat),
             lon=cfg.num("VEHICLE_LON", sim.fallback.lon),
             place=cfg.get("VEHICLE_PLACE", sim.fallback_label),
             battery_pct=cfg.num("VEHICLE_BATTERY_PCT", 82), range_full_mi=cfg.num("VEHICLE_RANGE_FULL_MI", 310),
@@ -268,9 +279,9 @@ class Engine:
         self.player = Player(resolve_device(self.cfg.get("AUDIO_OUTPUT_DEVICE"), kind="output"),
                              preroll_ms=self.cfg.num("TTS_PREROLL_MS", 650))
         self.player.gain = max(0.5, min(6.0, self.cfg.num("PLAYBACK_GAIN", self.player.gain)))
-        self.player.on_drained = lambda: self.loop.call_soon_threadsafe(self._on_drained)
-        from .audio import mic_channel
-        self.mic = Microphone(lambda f: self.loop.call_soon_threadsafe(self._on_frame, f),
+        from .audio import guard_loop_callback, mic_channel
+        self.player.on_drained = guard_loop_callback(self.loop, lambda: self.loop.call_soon_threadsafe(self._on_drained))
+        self.mic = Microphone(guard_loop_callback(self.loop, lambda f: self.loop.call_soon_threadsafe(self._on_frame, f)),
                               resolve_device(self.cfg.get("AUDIO_INPUT_DEVICE")),
                               channel=mic_channel(self.cfg.get("AUDIO_INPUT_DEVICE"), self.cfg.get("MIC_CHANNEL", "auto")))
         # STT_PROVIDER=nemotron: no batch recogniser; the Pipecat listener's streaming Nemotron is the only one.
@@ -309,8 +320,18 @@ class Engine:
         elif not self.stt and not self.listener:
             self.emit("toast", "Add a speech-to-text key (Deepgram, OpenAI or Groq) for voice")
         self._set_state("idle", "")
-        asyncio.create_task(self._ambient())
+        self._ambient_task = asyncio.create_task(self._ambient())
         self.fire_primer()
+        if not self.sim and prime_enabled(self.cfg) and self.cfg.get("LLM_PROVIDER") == "trt_edgellm":
+            self._keepalive_task = asyncio.create_task(self._keep_prefix_warm())
+
+    async def _keep_prefix_warm(self):
+        while True:
+            await asyncio.sleep(max(60, self.cfg.num("PREFIX_IDLE_S", 180)))
+            if (self.state == "idle" and (self._turn is None or self._turn.done())
+                    and not any(getattr(self, "thermal_flags", {}).values())
+                    and (self._primer_task is None or self._primer_task.done())):
+                self.fire_primer()
 
     async def _ambient(self) -> None:
         """Status-bar outside temperature, refreshed every 15 minutes."""
@@ -323,10 +344,24 @@ class Engine:
             await asyncio.sleep(900)
 
     async def stop(self) -> None:
+        self._stopping = True
+        mic, player = getattr(self, "mic", None), getattr(self, "player", None)
+        if mic is not None:
+            mic.close()
+        if player is not None:
+            player.close()
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            await asyncio.gather(self._keepalive_task, return_exceptions=True)
         if self._primer_task is not None:
             self._primer_task.cancel()
         if self._filler_warm is not None:
             self._filler_warm.cancel()
+        if self._ambient_task is not None:
+            self._ambient_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ambient_task
+            self._ambient_task = None
         if self.supervisor is not None:
             await self.supervisor.stop()
         await self._cancel_turn()
@@ -345,8 +380,6 @@ class Engine:
             await close_shared_clients()
         except Exception:                                            # noqa: BLE001
             log.exception("closing shared trt clients failed")
-        self.mic.close()
-        self.player.close()
         await self.http.aclose()
 
     # ── state ────────────────────────────────────────────────────
@@ -1059,6 +1092,8 @@ class Engine:
 
     # ── audio frames (event-loop thread) ─────────────────────────
     def _on_frame(self, frame: np.ndarray) -> None:
+        if getattr(self, "_stopping", False):
+            return
         if self.listener is not None:
             self._on_frame_listener(frame)
             return
@@ -1089,7 +1124,10 @@ class Engine:
                                        time.monotonic() - self._listen_started > self.vad.cfg.max_utterance_s):
                 self._end_listen()
             elif not self._heard_speech and time.monotonic() - self._listen_armed_at > 7.0:
-                self._abort_listen("")
+                if self._from_tap and self._tap_has_partial:
+                    self._end_listen()
+                else:
+                    self._abort_listen("")
         elif st == "idle":
             if ev == "start" and self.voice_opens_turn():
                 self._user_activity("you spoke")
@@ -1167,10 +1205,13 @@ class Engine:
         self.emit("user", {"text": "", "partial": True})
         self.emit("reply", "")
         self._heard_speech = heard
+        self._tap_has_partial = False
         self._listen_started = self._listen_armed_at = time.monotonic()
 
         async def partial(text: str) -> None:
-            if self.state == "listening":
+            if self.state == "listening" and self._listen_session is session:
+                if self._from_tap and any(c.isalnum() for c in text):
+                    self._tap_has_partial = True
                 self.emit("user", {"text": text, "partial": True})
                 spec = getattr(self, "speculative", None)
                 if spec is not None:
@@ -1183,7 +1224,7 @@ class Engine:
             return
         if getattr(self, "stt", None) is None:      # streaming-only, listener not up yet: nothing to listen with
             return
-        self._listen_session = self.stt.session(partial)
+        session = self._listen_session = self.stt.session(partial)
         if onset_t > 0.0:
             since = onset_t - self.ONSET_LEAD_S - 1e-6
             lead = [p for t, p in self._preroll_t if t >= since]
@@ -1300,7 +1341,7 @@ class Engine:
                 return
             self._begin_listen(heard=False)
         elif st == "listening":
-            if self._heard_speech:
+            if self._heard_speech or (self._from_tap and self._tap_has_partial):
                 if self.listener is not None:
                     self.listener.end_utterance()
                 else:
@@ -1544,22 +1585,31 @@ class Engine:
                else f"GPS {v.lat:.4f},{v.lon:.4f}, city not looked up yet (call get_current_location). "
                if v.fix_state in ("fix", "last")
                else "unknown, no GPS position yet (call get_current_location; never assume a city). ") +
-            f"Battery {v.battery_pct:.0f}% (~{v.range_mi:.0f} mi range). Cabin {v.cabin_temp_f:.0f}°F.")
+            (f"Fuel {v.fuel_pct:g}% ({v.fuel_range_km:g} km range). Battery {v.battery_pct:.0f}%." if v.gasoline
+             else f"Battery {v.battery_pct:.0f}% (~{v.range_mi:.0f} mi range).") + f" Cabin {v.cabin_temp_f:.0f}°F.")
 
     def _speaker_line(self) -> str:
         return ("\n" + self.speaker.line()) if self.speaker is not None and self.speaker.line() else ""
 
     def _static_system(self) -> dict:
         """The system message with nothing in it that changes within a session."""
-        return {"role": "system", "content": f"{self._persona()}Units: {self._units()}.\n{self._RULES}"}
+        power = " This car runs on gasoline. Use fuel for driving range. The battery level is separate." if self.vehicle.gasoline else ""
+        return {"role": "system", "content": f"You are the in-car voice assistant.{power} Units: {self._units()}.\n{self._RULES}"}
 
     def _live_context(self, hint: str = "") -> str:
         """What the static system message leaves out: the moved lines, in their original order."""
         from .tools import local_now
         now = local_now(self.vehicle)
-        parts = [self._state_line(now), *self.system_extra, self._route_line(), self._order_line(now),
+        vss = getattr(self, "vss", None)
+        motion = vss.context_line() if hasattr(vss, "context_line") else ""
+        state = (self._state_line(now)
+                 .replace("Car location: unknown, no GPS position yet", "GPS unknown")
+                 .replace("city not looked up yet (call get_current_location)", "city unknown (get_current_location)")
+                 .replace("), from the GPS.", ") GPS.")
+                 .replace(" mi range)", " mi)"))
+        parts = [state, motion, *self.system_extra, self._route_line(), self._order_line(now),
                  self._speaker_line(), hint]
-        return "\n".join(p.lstrip("\n") for p in parts if p)
+        return "\n".join(dict.fromkeys(p.strip() for p in parts if p and p.strip()))
 
     def _static_prefix(self) -> bool:
         return static_prefix_enabled(self.cfg)
@@ -1646,6 +1696,8 @@ class Engine:
                 self.emit("user", {"text": "", "partial": False})
                 self._set_state("idle", "")
                 return
+        previous_control = getattr(self, "_last_voice_control", None)
+        self._last_voice_control = None
         if await self._intercept(user_text):
             if self.state in ("thinking", "speaking", "listening"):
                 self._set_state("idle", "")
@@ -1669,6 +1721,72 @@ class Engine:
         if self._spans is None:
             self._span_begin()
         spans = self._spans
+        question = getattr(self, "vehicle_clarification", lambda _: "")(user_text)
+        commands = [] if question else getattr(self, "vehicle_commands", lambda _: [])(user_text)
+        if not commands and not question and previous_control and time.monotonic() - previous_control[1] < 30:
+            from .vehicle_dispatch import normalize
+            follow = re.fullmatch(r"(?:now )?(?:turn|switch) (?:it|them) (on|off)", normalize(user_text))
+            if follow:
+                commands = [(previous_control[0], follow[1] == "on")]
+        status = None if commands or question else getattr(self, "vehicle_status_request", lambda _: None)(user_text)
+        mail = getattr(self, "mail_body_request", lambda _: None)(user_text)
+        if mail or commands or question or status:
+            self.emit("card", None)
+            self._spoken = ""
+            cancelled = False
+            try:
+                replies = [question] if question else []
+                if mail:
+                    from .google.foreground_tools import read_selected_body
+                    try:
+                        replies = [await read_selected_body(self, mail)]
+                    except Exception:
+                        replies = ["I couldn't read that body. Please open it again."]
+                    commands, status = [], None
+                if status:
+                    from .vehicle_dispatch import status_reply
+                    try:
+                        result, _, _ = await self._timed_tool("vss_get_signals", {"domain": status[0]})
+                        replies.append(status_reply(result, status[1]))
+                    except Exception:
+                        log.exception("vehicle status read failed")
+                        replies.append("I could not verify the control state.")
+                for action, value in commands:
+                    try:
+                        result, _, _ = await self._timed_tool("vss_set_feature", {"action": action, "value": value})
+                    except Exception:
+                        log.exception("vehicle command failed")
+                        replies.append("I could not verify the control state.")
+                        break
+                    if result.get("error") or result.get("blocked") or "value" not in result:
+                        replies.append(result.get("reason") or result.get("error") or "No readback.")
+                        break
+                    actual = result["value"]
+                    if len(commands) == 1 and isinstance(actual, bool) and result.get("simulated"):
+                        self._last_voice_control = action, time.monotonic()
+                    label = ("on" if actual else "off") if isinstance(actual, bool) else str(actual)
+                    if result.get("unit") == "%":
+                        label += " percent"
+                    elif result.get("unit") == "°C":
+                        label += " degrees Celsius"
+                    elif action.endswith("_recline"):
+                        label += " degrees"
+                    replies.append(f"{action.replace('_', ' ').capitalize()} {label}.")
+                    if result.get("cleared_indicator") and " and " in user_text.casefold():
+                        replies.append(result["cleared_indicator"].replace("_", " ").capitalize() + " off.")
+                line = " ".join(replies)
+                self.messages.append({"role": "assistant", "content": "Mail readback requested." if mail else line})
+                self.emit("reply", line)
+                q = asyncio.Queue()
+                q.put_nowait(line)
+                q.put_nowait(None)
+                await self._speak_loop(q)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                self._finish_turn(spans, turn_idx, card_before, cancelled)
+            return
         planned = None
         if self._brain_ready():
             self.emit("card", None)
@@ -1728,6 +1846,7 @@ class Engine:
                     lines.insert(0, "Already done this turn, do not call again: " + "; ".join(done)
                                  + ". Mention it briefly and handle the rest.")
                 hint = "\n".join(([hint] if compound else []) + lines)
+            confirmed = ""
             for _round in range(self.MAX_ROUNDS):
                 buf = ""
                 text_this_round = ""
@@ -1744,7 +1863,13 @@ class Engine:
                     else:
                         turn_schemas = orch.select_tools(self.tools.schemas, user_text) if orch is not None else self.tools.schemas
                     async with asyncio.timeout(max(0.0, budget - (time.monotonic() - t0)) if compound else None):
+                        replies = ReplyFilter()
                         async for ev in self.llm.stream(self._request_messages(hint), turn_schemas):
+                            if ev[0] == "text":
+                                chunk = replies.feed(ev[1])
+                                if not chunk:
+                                    continue
+                                ev = ("text", chunk)
                             if ev[0] in ("text", "tool_calls"):
                                 self._mark("first_token")
                                 if llm_first is None:
@@ -1762,6 +1887,15 @@ class Engine:
                                 buf = await self._flush_sentences(buf)
                             elif ev[0] == "tool_calls":
                                 calls = ev[1]
+                        tail = replies.finish(bool(calls))
+                        if tail:
+                            text_this_round += tail
+                            if held is not None:
+                                held += tail
+                            else:
+                                shown += tail
+                                buf += tail
+                                self.emit("reply", clean_for_speech(shown))
                 except TimeoutError:
                     merged = True
                     await self._speak_merge(outcomes, subjects)
@@ -1820,9 +1954,13 @@ class Engine:
                     self.messages.append({"role": "tool", "tool_call_id": c["id"], "content": tool_result_json(
                         {"ok": True, "already_done": True})})
                 self._said_text = bool(shown.strip())
+                confirmed = ""
                 for c, (result, card, nav) in await self._run_tools(todo):
                     args = self._args(c)
                     result = label_stale(stamp(result))
+                    if len(calls) == 1 and not compound and not shown.strip() and not outcomes:
+                        from .brain.confirm import confirmation
+                        confirmed = confirmation(c["name"], args, result, user_text)
                     subjects[c["name"]] = str(args.get("query") or args.get("category") or "")
                     outcomes.append(outcome_from(c["name"], args, result, metric))
                     if self.planner:
@@ -1837,6 +1975,11 @@ class Engine:
                     if c["name"] == "set_climate":
                         self.emit("vehicle", self.vehicle.snapshot())
                 self._cant, self._vet_first = False, False
+                if confirmed:
+                    self.messages.append({"role": "assistant", "content": confirmed})
+                    self.emit("reply", confirmed)
+                    await self._speak_q.put(confirmed)
+                    break
                 if self.state == "thinking":
                     self.emit("caption", "Thinking")
                 if shown:
@@ -1847,7 +1990,13 @@ class Engine:
                     break
             else:
                 if (compound or forced) and not merged and not shown.strip() and not self._spoken.strip():
-                    await self._speak_merge(outcomes, subjects)
+                    merged = await self._speak_merge(outcomes, subjects)
+            if not shown.strip() and not self._spoken.strip() and not self._said_text and not merged and not confirmed:
+                line = ("I couldn't confirm the result. Please check before retrying." if outcomes
+                        else "I didn't get a response. Please try again.")
+                self.emit("reply", line)
+                self.messages.append({"role": "assistant", "content": line})
+                await self._speak_q.put(line)
             await self._speak_q.put(None)
             await self._speaker
         except asyncio.CancelledError:
@@ -1919,12 +2068,13 @@ class Engine:
                        int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0),
                        float(u.get("cost") or 0.0), first_s, total_s)
 
-    async def _speak_merge(self, outcomes: list, subjects: dict) -> None:
+    async def _speak_merge(self, outcomes: list, subjects: dict) -> bool:
         reply = merge_reply(outcomes, subjects)
         if reply:
             self.emit("reply", reply)
             self.messages.append({"role": "assistant", "content": reply})
             await self._speak_q.put(reply)
+        return bool(reply)
 
     @staticmethod
     def _args(call: dict) -> dict:

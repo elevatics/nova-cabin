@@ -272,7 +272,7 @@ def step_connect(ctx: Ctx) -> StepResult:
         return _fail("connect", f"cannot reach {login} with key auth", fix)
     ctx.act(f"ssh-copy-id {login}",
             lambda: subprocess.run(["ssh-copy-id", "-o", "ClearAllForwardings=yes",
-                                    "-o", "StrictHostKeyChecking=accept-new", target]))
+                                    "-o", "StrictHostKeyChecking=ask", target]))
     if ctx.remote.reachable():
         return StepResult("connect", "done", f"key installed for {login}")
     kind, line = _ssh_problem(ctx)
@@ -402,7 +402,7 @@ def _code_git(ctx: Ctx) -> StepResult:
                          "check the Pi can reach the origin over https, or use --source local")
     res = ctx.act(f"git fetch and checkout {ref} in {clone}", lambda: ctx.remote.run(
         f"git -C {q} fetch --quiet origin && "
-        f"git -C {q} checkout --quiet --force --detach {shlex.quote(ref)}", timeout=300))
+        f"git -C {q} checkout --quiet --detach {shlex.quote(ref)}", timeout=300))
     if res is not None and not res.ok:
         return _fail("code", (res.err.strip() or "git checkout failed")[-200:],
                      "push the commit to origin or use --source local")
@@ -418,12 +418,20 @@ def _code_git(ctx: Ctx) -> StepResult:
 
 def _code_local(ctx: Ctx) -> StepResult:
     root = ctx.opts.repo_root
-    listing = _git(root, "ls-files", "-co", "--exclude-standard", "-z")
-    files = [f for f in listing.split("\0")
-             if f and Path(f).name not in (".env", ".env.vault")
-             and ((root / f).exists() or (root / f).is_symlink())]
-    if not files:
-        return _fail("code", "git lists no files in the hub repo", "run nova from the repo checkout")
+    # A deployed cockpit may be a source mirror without Git metadata.
+    files = []
+    for pattern in ("cabin/**/*.py", "scripts/*.py", "requirements/peripheral.in",
+                    "pyproject.toml", "uv.lock", "README.md", "LICENSE", "setup.sh",
+                    "models.lock", "nova", "main.py", "scripts/*.sh"):
+        for path in root.glob(pattern):
+            rel = path.relative_to(root)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root.resolve()):
+                files.append(str(rel))
+    if "cabin/cli.py" not in files or "pyproject.toml" not in files:
+        return _fail("code", "incomplete Nova source tree", "run from a complete cockpit checkout")
+    files.sort()
     q = shlex.quote(ctx.clone)
 
     def push():
@@ -622,7 +630,7 @@ def step_f455(ctx: Ctx) -> StepResult:
                           "run setup again in a terminal so the build tools can be installed")
     rsid_repo = shlex.quote(ctx.home_abs + "/RealSenseID")
     cmd = (f"cd {shlex.quote(ctx.clone)} && RSID_REPO={rsid_repo} "
-           f"SETUP_STEPS=realsense bash setup.sh --yes")
+           f"NOVA_CABIN_DATA={shlex.quote(ctx.home_abs)} SETUP_STEPS=realsense bash setup.sh --yes")
     res = ctx.act("build the F455 SDK (setup.sh realsense)", lambda: ctx.remote.run(cmd, timeout=3600))
     if res is None:
         return StepResult("f455", "skip", "dry run, would build the F455 SDK")
@@ -819,7 +827,7 @@ def step_check(ctx: Ctx) -> StepResult:
     prof = None if ctx.opts.skip_hub else profile.load()
     if prof is None:
         return StepResult("check", "skip", "no paired profile")
-    checks = run_checks(prof, ctx.remote, env_file=ctx.opts.env_file)
+    checks = run_checks(prof, ctx.remote, env_file=ctx.opts.env_file, capture_frame=False)
     ctx.out(render_checks(checks))
     fails = sum(1 for c in checks if c.status == "fail")
     warns = sum(1 for c in checks if c.status == "warn")
@@ -869,15 +877,35 @@ def _persist(ctx: Ctx, out: Callable[[str], None]) -> None:
 def run_setup(opts: SetupOptions, *, remote: Remote | None = None, out: Callable[[str], None] = print,
               ask: Callable[[str], bool] | None = None, steps=None) -> int:
     ctx = Ctx(opts=opts, remote=remote or Remote(opts.target), out=out, ask=ask or _default_ask(opts))
-    for name, fn in (steps if steps is not None else STEPS):
+    plan = list(steps if steps is not None else STEPS)
+    started = time.monotonic()
+    completed = 0
+    failed = set()
+    requires = {
+        "inspect": {"connect"}, "root": {"inspect"}, "uv": {"inspect"},
+        "code": {"inspect"}, "venv": {"uv", "code"}, "deps": {"venv"},
+        "f455": {"deps", "root"}, "config": {"deps", "root"},
+        "service": {"config", "f455"}, "hub": {"service"}, "check": {"hub"},
+    }
+    for index, (name, fn) in enumerate(plan, 1):
+        elapsed = time.monotonic() - started
+        eta = f"~{int(elapsed * (len(plan) - completed) / completed)}s" if completed and elapsed else "estimating"
+        out(f"[{index}/{len(plan)}] {name} | elapsed {int(elapsed)}s | ETA {eta}")
         try:
-            res = fn(ctx)
+            blockers = failed.intersection(requires.get(name, ()))
+            if blockers:
+                failed.add(name)
+                res = StepResult(name, "skip", "requires " + ", ".join(sorted(blockers)))
+            else:
+                res = fn(ctx)
         except Exception as exc:  # a step must never crash the runner
             res = StepResult(name, "fail", f"{type(exc).__name__}: {exc}")
         for line in format_result(res):
             out(line)
+        completed += 1
         if res.status == "fail":
-            _persist(ctx, out)
-            return 1
+            failed.add(name)
+            if steps is not None or name in {"connect", "inspect"}:
+                break
     _persist(ctx, out)
-    return 0
+    return int(bool(failed))

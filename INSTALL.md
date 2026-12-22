@@ -1,159 +1,144 @@
-# Install & Setup Guide
+# Install Nova Cabin
 
-Targeted at Raspberry Pi 5 (64-bit Raspberry Pi OS Bookworm+, 8 GB RAM, Wayland desktop, optional AI HAT+ 2 with HailoRT 5.3) and x86-64 Linux desktops (Debian, Ubuntu, Arch). About 6 GB of free disk space is required.
+## 1. Start on the cockpit host
 
-## 1. Prerequisites
-
-- **OS & Python:** 64-bit Linux with Wayland/EGL graphics and Python 3.12+.
-- **System packages:** `git`, `cmake`, `build-essential`, `libegl1`, `libgl1`, `libxkbcommon0`, `libfontconfig1`, `libportaudio2`, `libsndfile1`, `espeak-ng`, `libspeexdsp1`, `gpsd`, `gpsd-clients` (installed automatically by `./setup.sh`).
-- **Audio hardware:** ReSpeaker XVF3800 USB mic array (recommended) or WM8960 audio codec HAT.
-- **Optional hardware:** Intel RealSense F455 depth/RGB camera for Face ID, USB/serial NMEA GPS receiver.
-
-## 2. Clone and Run Setup
+Choose **Jetson AGX Thor** for a standalone cockpit (`--demo`) or a **Linux laptop** for remote development (`--dev`). Use a clean checkout on each host.
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/Senthi1Kumar/nova-cabin.git
+git clone --branch main --single-branch https://github.com/elevatics/nova-cabin.git
 cd nova-cabin
-./setup.sh
-```
-
-`./setup.sh` installs `uv` (if absent), creates `.venv`, syncs locked dependencies from `pyproject.toml` and `uv.lock` (`uv sync --extra pi` on Pi) plus the vendored DriveAuth package (`packaging/vendor/driveauth_edge-*.whl`), downloads checksum-verified models listed in `models.lock` (Silero VAD, Smart Turn v3.2, Parakeet / Nemotron STT, Phonon TTS), configures PipeWire audio, attempts to build `mapservice/build/libnova_map.so` if DriveOS headers/libraries are present, installs the `nova` CLI, and finishes by running `nova doctor`.
-
-| Command | Effect |
-|---|---|
-| `./setup.sh --yes` | Non-interactive install |
-| `./setup.sh --no-apt` | Skip system package installation |
-| `./setup.sh --check` | Run diagnostics (`scripts/doctor.py`) only |
-| `SETUP_DRY_RUN=1 ./setup.sh` | Print every step without executing |
-
-## 3. Configure `.env` (API Keys & Pipeline Settings)
-
-```bash
-cp .env.example .env
+umask 077
+test -f .env || install -m 600 .env.example .env
 chmod 600 .env
+export PI_TARGET='operator@peripheral.local'  # example only
+```
+
+`.env` is created with owner-only (`0600`) permissions if absent and holds host-specific settings. Keep secrets blank until setup completes.
+
+Set `PI_TARGET` to `<pi-user>@<hostname-or-lan-ip>` (or an SSH alias) reachable on the cockpit network. You can also omit `--pi "$PI_TARGET"` during interactive setup to be prompted.
+
+```mermaid
+flowchart LR
+  subgraph P[Peripheral Pi]
+    HW[USB camera · GPS · RealSense ID] --> D[Peripheral daemon]
+  end
+  subgraph T[Thor]
+    A[Demo cockpit] --> B[TRT main and vision]
+    A --> S[Cohere STT]
+    A --> F[SCRFD CUDA]
+  end
+  D <-->|LAN HTTPS and WSS · Demo| A
+  D <-->|LAN HTTPS and WSS · Dev| L[Laptop cockpit]
+  L <-->|SSH socket| B
+  L <-->|SSH port forward| S
+  L -. optional SSH socket .-> F
+```
+
+Each cockpit pairs with its own Raspberry Pi. The cockpit runs the Qt Quick UI, tool orchestration, audio I/O, Phonon TTS, and maps; the Pi serves cabin camera frames over WebSocket, GPS updates, and RealSense F455 Face ID status. Standalone Demo deployments do not require a laptop.
+
+## 2. Prepare Thor
+
+Ensure JetPack, CUDA, and the TensorRT Edge-LLM / CUDA ASR Python environments are installed on Thor. Keep the TRT and ASR environments separate when they require different `transformers` versions. Set `TRT_PYTHON` and `ASR_PYTHON` explicitly if auto-discovery does not find them, and optionally supply a hash-pinned wheel list via `NOVA_GPU_REQUIREMENTS`.
+
+Place the SCRFD-2.5G ONNX weights at `~/.nova/models/scrfd_2.5g_kps.onnx` (or override the path with `FACE_MODEL`). Setup checks both the weight file and ONNX Runtime CUDA provider availability.
+
+For native 3D maps on either cockpit, set `DRIVEOS_SOURCE` to the DriveOS checkout and `DOS_MAPLIBRE_PREFIX` to the installed MapLibre Native C SDK for your architecture. Setup compiles Nova's bridge library against that SDK.
+
+On Thor, run from the repository checkout:
+
+```bash
+scripts/thor_setup.sh prepare
+# Optional: link an existing engine cache outside ~/.nova/models/trt-edgellm
+# scripts/thor_setup.sh adopt-cache "$HOME/path/to/cache"
+scripts/thor_setup.sh check
+# First-time engine compilation only (if no compatible cache exists yet):
+# scripts/thor_setup.sh build-trt
+scripts/thor_setup.sh start-all
+```
+
+Verify that `~/.nova/config/thor.env` matches your engine cache manifest (roles `main,vlm`) before confirming startup. For a fresh host with no existing engines, use `build-trt` once to compile into `~/.nova/models/trt-edgellm`; subsequent starts reuse the cache via `start-all`. If `check` reports missing app dependencies on a fresh host, complete step 3 first, then re-run `check` and `start-all`. Keep the `start-all` terminal open while using Nova.
+
+## 3. Install and pair
+
+Enable SSH on the Raspberry Pi and connect its peripherals (webcam, GPS receiver, RealSense F455). For Dev mode, open the [inference tunnel](#dev-tunnel) first so setup can verify remote services.
+
+```bash
+./nova setup --demo --pi "$PI_TARGET"   # Thor standalone cockpit
+# OR
+./nova setup --dev --pi "$PI_TARGET"    # Laptop development cockpit
+```
+
+Setup offers to create an SSH key if needed. Verify the host fingerprint against the Pi console before accepting; SSH may prompt for the Pi password once to install the public key, and package installation may prompt for `sudo`.
+
+Setup deploys the peripheral daemon over SSH, configures the Pi environment and user service, generates or reuses the session secret and TLS certificate, verifies the live certificate against the SSH copy, and stores the paired URL and trust bundle locally. If a certificate mismatch is reported, stop and verify the target device before continuing.
+
+To set up Thor first and pair the Raspberry Pi later:
+
+```bash
+./nova setup --demo --host-check
+# Once the Pi is connected on the LAN
+./nova setup --demo --pair-only --pi "$PI_TARGET" --resume
+```
+
+## 4. Add credentials and launch
+
+Edit `.env` to add keys for the external services you want to enable (`EXA_API_KEY`, `TAVILY_API_KEY`, `MAPBOX_ACCESS_TOKEN`, and optional Google OAuth client credentials). Transfer shared team credentials through a password manager or secret store rather than chat or email, and leave host-specific paths, URLs, SSH settings, and pairing entries intact.
+
+```bash
 nano .env
+./nova config-check --seal --demo-keys
+./nova vault check
+./nova pi check --no-frame
+./nova doctor
+./nova run
 ```
 
-### Core & Optional Keys
+`config-check --seal` enforces `0600` permissions on `.env`, moves recognized secrets into the local encrypted vault, and reports key names only (never values). The `--demo-keys` flag checks for Exa, Tavily, and Mapbox credentials; omit it for local-only voice operation. Google Workspace connectors require OAuth client credentials in the vault and per-user sign-in under **Driver → Apps**. Keep `~/.config/nova-cabin/vault.key` backed up separately from the encrypted vault file.
 
-- **Required for live conversations & 3D navigation:**
-  - `OPENROUTER_API_KEY`: LLM API key (also supports `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY` via `LLM_PROVIDER`).
-  - `MAPBOX_ACCESS_TOKEN`: Mapbox public token (`pk.*`) for 3D buildings, live traffic routes, geocoding, and corridor POIs.
-- **Recommended for noisy cabin voice isolation:**
-  - `AIC_SDK_LICENSE`: License key for `ai-coustics` Quail Voice Focus speech enhancement and VAD (`VAD_ENGINE=auto`, `AIC_ENHANCEMENT_LEVEL=1.0`).
-- **Optional integrations:**
-  - Google Workspace MCP: `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` (connect Gmail, Calendar, Drive, Docs, Tasks, and Contacts individually from `Driver -> Apps`).
-  - Web & Deep Research: `EXA_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, or `BRAVE_SEARCH_API_KEY`.
-  - Weather: `OPENWEATHER_API_KEY` (optional; Open-Meteo is used automatically if unset).
-  - Payments (test mode only): `STRIPE_SECRET_KEY` (`sk_test_` / `rk_test_`) and Twilio OTP keys (`TWILIO_ACCOUNT_SID`, `TWILIO_VERIFY_SERVICE_SID`, `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`, `DRIVER_PHONE`).
-  - Prompt Firewall / Ranking: `TYPESAFE_API_KEY` (falls back cleanly to local deterministic rules when unset).
+## Dev tunnel
 
-### Recommended Non-Secret `.env` Settings
-
-```ini
-LISTEN_MODE=handsfree
-WAKE_WORD=
-MIC_CHANNEL=auto
-VAD_ENGINE=auto
-VAD_MIN_VOLUME=0.35
-VAD_SENSITIVITY=0.45
-VAD_START_MS=260
-AIC_ENHANCEMENT_LEVEL=1.0
-SPEAKER_TAG=on
-SPEAKER_GATE=on
-SPEAKER_TAG_DRIVER_MIN=0.45
-SPEAKER_TAG_PASSENGER_MAX=0.28
-MAP_3D=on
-MAP_HEADING_UP=off
-AGENT_HARNESS=deep
-```
-
-## 4. Encrypt Secrets into `.env.vault`
-
-After saving keys into `.env`, seal them into `.env.vault` so no plaintext API keys remain on disk:
+To offload SCRFD face detection to Thor during laptop development, start the detector service on Thor in a separate terminal (set `FACE_MODEL` if the weights live outside `~/.nova/models`):
 
 ```bash
-.venv/bin/python -m cabin.vault seal      # encrypts secrets to .env.vault and strips plaintext values from .env
-.venv/bin/python -m cabin.vault check     # verifies decryption works cleanly
-.venv/bin/python -m cabin.vault list      # inspects stored key names (never prints values)
+.venv/bin/python -m cabin.vision.remote_scrfd "$XDG_RUNTIME_DIR/nova-scrfd.sock"
 ```
 
-To add or rotate a single key later without re-entering plaintext in `.env`:
+On the laptop, replace `thor-dev` with your Thor SSH alias and keep the tunnel open (omit the SCRFD forward if unused):
 
 ```bash
-.venv/bin/python -m cabin.vault set AIC_SDK_LICENSE
+host=thor-dev
+remote=$(ssh -o ClearAllForwardings=yes "$host" 'printf %s "$XDG_RUNTIME_DIR"')
+test -n "$remote" && ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L "$XDG_RUNTIME_DIR/nova-trt-thor.sock:$remote/nova-trt.sock" \
+  -L localhost:18766:localhost:8766 \
+  -L "$XDG_RUNTIME_DIR/nova-scrfd.sock:$remote/nova-scrfd.sock" "$host"
 ```
 
-Vault encryption uses a `0600` local key at `~/.config/nova-cabin/vault.key` (override path with `NOVA_VAULT_KEY`). Back this key file up securely off the device. Never commit `.env`, `.env.vault`, or `vault.key`.
+To enable remote face detection, print the socket URI on the laptop with `printf 'unix://%s/nova-scrfd.sock\n' "$XDG_RUNTIME_DIR"` and set `SCRFD_URL` in `.env` (leave it blank on Thor). The remote detector runs on CUDA and falls back to local detection if the tunnel drops.
 
-## 5. Audio Hardware Setup
+## Offline verification
 
-Nova Cabin captures audio and plays TTS through PipeWire (`16 kHz` mono input pipeline).
-
-### ReSpeaker XVF3800 USB Array (Recommended)
-
-1. Connect via USB and confirm enumeration: `arecord -l` and `lsusb`.
-2. Set in `.env`:
-   ```ini
-   AUDIO_INPUT_DEVICE=XVF3800
-   MIC_CHANNEL=auto
-   DRIVER_GATE=auto
-   DRIVER_BEARING_DEG=0
-   ```
-   With `MIC_CHANNEL=auto`, the app automatically extracts channel 1 (hardware AEC-cleaned ASR beam) from the stereo XVF3800 stream before passing audio into `ai-coustics` Voice Focus and speaker gating.
-3. Grant non-root USB access for Direction-of-Arrival (DOA) queries:
-   ```bash
-   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="2886", MODE="0666"' | sudo tee /etc/udev/rules.d/99-xvf3800.rules
-   sudo udevadm control --reload-rules && sudo udevadm trigger
-   ```
-
-### WM8960 Audio HAT
-
-1. Enable the codec overlay in `/boot/firmware/config.txt`, remove any stale `/etc/asound.conf`, and reboot.
-2. Confirm PipeWire sees the device (`wpctl status`, `arecord -l`).
-3. Keep software echo defaults in `.env`:
-   ```ini
-   AEC=auto
-   AEC_FALLBACK=half_duplex
-   ```
-
-## 6. Optional Hardware & Native 3D Map
-
-- **GPS (`gpsd`):** Install `gpsd` and point it at your receiver (e.g., `/dev/ttyUSB0`). Serial access requires group membership:
-  - Debian/Ubuntu/Pi OS: `sudo usermod -aG dialout $USER`
-  - Arch Linux: `sudo usermod -aG uucp $USER`
-- **Face ID (RealSense F455):** When connected, `./setup.sh` offers to build RealSense ID `v3.6.1` into `~/repos/RealSenseID` (`RSID_REPO` overrides path).
-- **Native 3D Map Library (`libnova_map.so`):** When rebuilding after changes to `mapservice/nova_map.c`, run:
-  ```bash
-  cmake -S mapservice -B mapservice/build -DCMAKE_BUILD_TYPE=Release
-  cmake --build mapservice/build -j4
-  ```
-
-## 7. Run and Verify
+When Thor services are stopped, validate saved settings and vault entries without connecting to live endpoints:
 
 ```bash
-./setup.sh --check
-NOVA_AUDIO_MUTE=1 .venv/bin/python -m pytest tests -q -p no:cacheprovider
-./run.sh
+./nova config-check --offline --demo-keys
 ```
 
-For headless SSH testing on a Pi with an active desktop session:
+After starting the inference services, run `./nova trt-daemon --check`, `./nova config-check`, and `./nova doctor` for full live checks.
+
+## Recovery
+
+Re-run the same `./nova setup` command with `--resume` after resolving an error; independent stages continue even if one step fails. To collect redacted diagnostics, run:
 
 ```bash
-export XDG_RUNTIME_DIR=/run/user/$(id -u)
-export WAYLAND_DISPLAY=wayland-0
-./run.sh
+./nova logs export --setup --no-doctor
 ```
 
-## 8. x86-64 Linux Laptop & CUDA
+Bootstrap transcripts are stored under `logs/` inside the Nova data directory (`~/.local/share/nova-cabin` or `~/.nova`). Check audio input and output routing on the cockpit with `wpctl status`.
 
-The same `./setup.sh` supports Debian/Ubuntu (`apt`) and Arch (`pacman`). On an NVIDIA laptop with `nvidia-smi`, `nvcc`, and `patchelf` installed, build CUDA speech support with:
+## First driver and returning users
 
-```bash
-./setup.sh --cuda
-```
-
-- `NEMOTRON_QUANT` selects `q8_0` (default CPU), `f16` (default `--cuda`), or `f32`.
-- Models and CUDA libraries install into `${XDG_DATA_HOME:-~/.local/share}/nova-cabin/models`.
-- Existing `.env` entries are preserved on re-run; only missing defaults are appended.
+1. Open **Driver → Face ID**. Confirm the RealSense F455 is connected and review biometric consent. For a new user, choose **I agree**, enter a display name, select **Enroll new face**, and follow the single-face capture prompt.
+2. If an enrolled face already exists on the camera, select **Use** (or **Rename** to update its label). Use **Re-enroll** only to replace an existing template.
+3. Open **Driver → Profile**. Select an existing profile or **Add profile**, save the driver name, then select and authenticate the matching face to link it. Confirm **Face linked** appears—profiles link by verified biometric authentication, not by display name.
+4. Once presence recognition works, connect the Google Workspace apps you need under **Driver → Apps**, then try a read-only query and a simulated vehicle control. Keep checkout in test mode; presence recognition does not replace payment approval.

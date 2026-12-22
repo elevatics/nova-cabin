@@ -128,7 +128,8 @@ def _parse(request: httpx.Request, default_lane: str):
         if not isinstance(body, dict):
             raise TrtError("bad_request", "request body must be a JSON object")
         lane = body.pop("nova_lane", None) or default_lane
-        return "chat", body, lane
+        from ..prompt_prefix import prepare_trt_request
+        return "chat", prepare_trt_request(body), lane
     if request.method == "GET" and path.endswith("/models"):
         return "models", None, default_lane
     return None, None, None

@@ -194,7 +194,7 @@ def test_code_git_uses_https_origin(tmp_path, monkeypatch):
     assert res.status == "done"
     cmds = remote.run_cmds()
     assert any("git clone" in c and "https://github.com/org/repo.git" in c for c in cmds)
-    assert any("checkout --quiet --force --detach " + "a" * 40 in c for c in cmds)
+    assert any("checkout --quiet --detach " + "a" * 40 in c for c in cmds)
     assert ctx.state["commit"] == "abc1234"
 
 
@@ -287,7 +287,10 @@ def test_run_setup_output_format_and_stops_after_first_fail(tmp_path):
     rc = run_setup(opts, remote=FakeRemote(), out=lines.append,
                    steps=[("a", ok), ("b", bad), ("c", never)])
     assert rc == 1 and called == ["a", "b"]
-    assert lines == ["[a] ok    fine", "[b] fail  broken", "      fix: do this"]
+    assert lines[0].startswith("[1/3] a | elapsed ")
+    assert lines[1] == "[a] ok    fine"
+    assert lines[2].startswith("[2/3] b | elapsed ")
+    assert lines[3:] == ["[b] fail  broken", "      fix: do this"]
 
 
 def test_run_setup_returns_zero_on_warn(tmp_path):
@@ -633,7 +636,7 @@ def test_hub_brackets_ipv6_host(tmp_path, monkeypatch):
 def fake_check_module(monkeypatch, statuses):
     mod = types.ModuleType("cabin.pihost.check")
     calls = []
-    mod.run_checks = lambda prof, remote, *, env_file: calls.append((prof, env_file)) or [
+    mod.run_checks = lambda prof, remote, *, env_file, capture_frame: calls.append((prof, env_file)) or [
         types.SimpleNamespace(status=s) for s in statuses]
     mod.render = lambda checks: f"rendered {len(checks)}"
     monkeypatch.setitem(sys.modules, "cabin.pihost.check", mod)
@@ -773,7 +776,7 @@ def test_connect_creates_key_when_missing(tmp_path, monkeypatch):
     setup.step_connect(ctx)
     assert "Create an ssh key for this computer?" in asked[0]
     assert ran[0][:4] == ["ssh-keygen", "-t", "ed25519", "-N"]
-    assert ran[1][0] == "ssh-copy-id" and "StrictHostKeyChecking=accept-new" in ran[1]
+    assert ran[1][0] == "ssh-copy-id" and "StrictHostKeyChecking=ask" in ran[1]
 
 
 def test_connect_without_key_and_tty_fails_with_keygen_fix(tmp_path, monkeypatch):
@@ -914,3 +917,17 @@ def test_pi_cli_turns_ctrl_c_into_exit_130(monkeypatch, capsys):
     monkeypatch.setattr(pi_cli, "_main", interrupted)
     assert pi_cli.main(["status"], env_file=Path("unused.env")) == 130
     assert "interrupted" in capsys.readouterr().out
+
+
+def test_local_mirror_only_copies_peripheral_sources(tmp_path):
+    allowed = {"cabin/cli.py", "cabin/peripherals/daemon.py", "requirements/peripheral.in",
+               "pyproject.toml", "setup.sh"}
+    for name in allowed | {".env.bak", ".docs/private.md", "cabin/.scratch/private.py",
+                           "debug.log", "vault.key", "private.pem"}:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    (tmp_path / "cabin/link.py").symlink_to(tmp_path / "vault.key")
+    ctx = make_ctx(tmp_path, source="local")
+    assert setup.step_code(ctx).status == "done"
+    assert set(ctx.remote.kinds("rsync_files")[0][1]) == allowed

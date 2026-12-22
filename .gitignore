@@ -24,3 +24,10 @@ mapservice/build/
 .idea/
 eval_results/
 .docs/
+# Local experiments and recordings
+/scripts/bench_cabin_stages.py
+/scripts/voice_stage_report.py
+/scratch/
+/secrets/
+/recordings/
+/vault/

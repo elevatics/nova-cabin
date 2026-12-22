@@ -18,7 +18,7 @@ Item {
         width: parent.width - x - 20; elide: Text.ElideRight
         visible: !root.plain
         textFormat: Text.StyledText
-        text: "<font color='" + Theme.textDim + "'>" + root.label + "</font>&nbsp;&nbsp;" + root.value
+        text: root.plain ? "" : "<font color='" + Theme.textDim + "'>" + root.label + "</font>&nbsp;&nbsp;" + root.value
         color: Theme.text
         font.family: Theme.family; font.pixelSize: 23; font.features: { "tnum": 1 }
     }

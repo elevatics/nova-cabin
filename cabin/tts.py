@@ -205,6 +205,7 @@ def _phonon(cfg: Settings, require_cached: bool):
         if require_cached and not model_cached():
             return None
         return PhononTTS(voice=cfg.get("PHONON_VOICE") or None,
+                         first_chunk_s=cfg.num("PHONON_FIRST_CHUNK_MS", 250) / 1000,
                          duration_delta=cfg.num("PHONON_DURATION_DELTA", -0.25))
     except Exception as e:                               # noqa: BLE001
         log.info("Phonon unavailable: %s", e)

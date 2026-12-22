@@ -31,9 +31,19 @@ class Vehicle:
     fix_state: str = "sim"
     heading: float = 0.0
     speed_mps: float = 0.0
+    gasoline: bool = False
+    fuel_pct: float = 64
+    fuel_range_km: float = 420
+
+    def fuel_at_arrival(self, distance_m: float) -> float:
+        if self.fuel_range_km <= 0:
+            return 0.0
+        return max(0.0, self.fuel_pct * (1 - distance_m / (1000 * self.fuel_range_km)))
 
     @property
     def range_mi(self) -> float:
+        if self.gasoline:
+            return self.fuel_range_km / 1.609344
         return self.battery_pct / 100 * self.range_full_mi
 
     @property
@@ -42,6 +52,9 @@ class Vehicle:
 
     def snapshot(self) -> dict:
         d = asdict(self)
+        if not self.gasoline:
+            d.pop("fuel_pct")
+            d.pop("fuel_range_km")
         d["range_mi"] = round(self.range_mi)
         return d
 
@@ -49,8 +62,8 @@ class Vehicle:
 SCHEMAS = [
     {"type": "function", "function": {
         "name": "plan_trip",
-        "description": "Plan a drive to a destination: route distance and time, EV charging stops, arrival "
-                       "battery and destination weather. Shows a trip card with the route map.",
+        "description": "Plan a drive to a destination: route distance and time, fuel or EV charging needs, arrival "
+                       "energy and destination weather. Shows a trip card with the route map.",
         "parameters": {"type": "object", "properties": {
             "destination": {"type": "string", "description": "Place name or address"},
             "when": {"type": "string", "description": "Optional departure, e.g. 'Saturday 9am'"}},
@@ -98,7 +111,7 @@ SCHEMAS = [
             "fan": {"type": "integer", "minimum": 0, "maximum": 10}, "ac_on": {"type": "boolean"}}}}},
     {"type": "function", "function": {
         "name": "vehicle_status",
-        "description": "Battery, range, cabin temperature and location of the car.",
+        "description": "Fuel, battery, range, cabin temperature and location of the car.",
         "parameters": {"type": "object", "properties": {}}}},
 ]
 
@@ -157,9 +170,10 @@ class Toolbox:
         fn = self._extra.get(name) or getattr(self, "t_" + name, None)
         if fn is None:
             return {"error": f"unknown tool {name}"}, None, None
-        if self.maps is not None and self.located:
+        # Local controls do not depend on reverse geocoding. Aperture rain checks run separately.
+        if not name.startswith("vss_") and name != "set_climate" and self.maps is not None and self.located:
             try:
-                await self.refresh_place()                       # every tool sees the real city, not the default
+                await self.refresh_place()
             except Exception as e:                               # noqa: BLE001
                 log.warning("place refresh failed: %s", type(e).__name__)
         try:
@@ -184,7 +198,9 @@ class Toolbox:
         full = self.v.range_full_mi
         reserve = 0.10 * full
         stops, charge_min, charger = 0, 0, None
-        if dist_mi <= self.v.range_mi - reserve:
+        if getattr(self.v, 'gasoline', False):
+            arrival = self.v.fuel_at_arrival(route.distance_m)
+        elif dist_mi <= self.v.range_mi - reserve:
             arrival = self.v.battery_pct - dist_mi / full * 100
         else:
             first_leg = max(self.v.range_mi - 0.15 * full, 0)
@@ -240,6 +256,12 @@ class Toolbox:
                   "charge_location": charger and (charger["town"] or charger["name"]), "charge_minutes": charge_min,
                   "arrival_battery_pct": round(max(arrival, 0)), "eta_if_leaving_now": eta, "weather": wx_txt,
                   "departure": when or "now"}
+        if getattr(self.v, 'gasoline', False):
+            for key in ("charging_stops", "charge_location", "charge_minutes", "arrival_battery_pct"):
+                result.pop(key)
+            result.update(refuel_needed=arrival <= 5, arrival_fuel_pct=round(arrival))
+            card["rows"][1].update(icon="route", label="Refuel", value="Needed" if arrival <= 5 else "Not needed")
+            card["rows"][2].update(icon="route", value=f"{arrival:.0f}% fuel" if arrival > 5 else "Refuel needed")
         return result, card, None
 
     # ── find_places ──────────────────────────────────────────────
@@ -396,11 +418,13 @@ class Toolbox:
                                      route=route.coords)
         eta = (dt.datetime.now() + dt.timedelta(seconds=route.duration_s)).strftime("%-I:%M %p")
         need = route.distance_m / M_PER_MI
-        arrival = self.v.battery_pct - need / self.v.range_full_mi * 100
+        arrival = (self.v.fuel_at_arrival(route.distance_m) if getattr(self.v, 'gasoline', False) else
+                   self.v.battery_pct - need / self.v.range_full_mi * 100)
         pins = [(self.v.lat, self.v.lon, "car"), (lat, lon, "dest")]
         return {"name": name, "address": address, "map": img, "distance": self.dist(route.distance_m),
                 "duration": fmt_dur(route.duration_s), "eta": eta,
-                "arrival": f"{max(arrival, 0):.0f}%" if arrival > 5 else "Charge needed",
+                "arrival": f"{max(arrival, 0):.0f}%" if arrival > 5 else ("Refuel needed" if getattr(self.v, 'gasoline', False) else "Charge needed"),
+                "gasoline": getattr(self.v, 'gasoline', False),
                 "pins": [[a, b, c] for a, b, c in pins],
                 "route": [[a, b] for a, b in simplify(route.coords, 120)]}
 
@@ -439,7 +463,20 @@ _META_KEYS = ("ok", "error", "as_of", "stale", "source", "agent", "note", "statu
 def tool_result_json(r: dict) -> str:
     """JSON for a tool message, at most TOOL_RESULT_MAX chars and always valid: an oversized result keeps its
     metadata (as_of, stale, ok, ...) as fields and carries the rest as a cut-down string."""
+    if isinstance(r, dict) and r.get("service") == "contacts" and isinstance(r.get("contacts"), list):
+        from .guard.firewall import wrap_untrusted
+        raw = json.dumps(r["contacts"], ensure_ascii=False, default=str)
+        if r.get("content") == wrap_untrusted("contacts", raw):
+            r = {k: v for k, v in r.items() if k != "contacts"}
+    if (isinstance(r, dict) and "simulated" in r and "parked" in r
+            and isinstance(r.get("features"), list) and all(isinstance(f, dict) for f in r["features"])):
+        def capability(f):
+            limits = {"min", "max", "step"} if f.get("kind") in ("read", "toggle", "choice") else set()
+            return {k: v for k, v in f.items() if k not in limits and (k == "value" or v not in ("", []))}
+        r = {**r, "features": [capability(f) for f in r["features"]]}
     full = json.dumps(r, ensure_ascii=False, default=str)
+    if len(full) > 256:
+        full = json.dumps(r, ensure_ascii=False, default=str, separators=(",", ":"))
     if len(full) <= TOOL_RESULT_MAX:
         return full
     meta = {k: r[k] for k in _META_KEYS if isinstance(r, dict) and k in r}

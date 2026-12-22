@@ -18,7 +18,9 @@ _ROUTING_PATH = Path(__file__).with_name("surface_routing.json")
 
 _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
     "vehicle": re.compile(
-        r"\b(ac|air|temp|climate|heat|heater|seat|fan|window|sunroof|light|battery|range|tire|diagnostic|volume|music|car|cabin)\b",
+        r"\b(ac|air|temp|climate|heat|heater|seat|fan|window|sunroof|light|battery|range|tire|diagnostic|volume|music|car|cabin|"
+        r"doors?|tailgate|trunk|mirrors?|wipers?|lights?|indicators?|brakes?|tires?|odometer|toll|display|fuel|"
+        r"steering|windows|seats|headlights?|defrost|hvac|gear|child lock|seat belt|turn signal|drive mode)\b",
         re.IGNORECASE,
     ),
     "navigation": re.compile(

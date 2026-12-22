@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 from cabin.vision.camera import Camera
 
@@ -200,3 +201,53 @@ def test_plugin_close_flushes_the_queued_stop(monkeypatch) -> None:
 
     asyncio.run(run())
     assert calls[-1] == "stop"
+    cam.start()
+    cam.flush_remote_power()
+    assert not cam.ok and calls[-1] == "stop"
+
+
+def test_preview_shutdown_joins_an_in_flight_fetch() -> None:
+    from cabin.services.cabin_cam import CabinCamBridge, CabinCamFeed
+
+    in_fetch = threading.Event()
+    release = threading.Event()
+
+    def fetch():
+        in_fetch.set()
+        release.wait(5)
+        return None
+
+    cam = SimpleNamespace(muted=False, ok=True, remote=True)
+    feed = CabinCamFeed(lambda: cam, lambda: (fetch, lambda: None), interval_s=0.01)
+    bridge = CabinCamBridge(feed, spawn=None, vlm_fn=lambda: None, frame_fn=lambda: None, speed_kmh_fn=lambda: 0.0)
+    bridge.setOpen(True)
+    assert in_fetch.wait(5)
+    done = threading.Event()
+
+    def shut() -> None:
+        bridge.shutdown()
+        done.set()
+
+    threading.Thread(target=shut).start()
+    assert not done.wait(0.1)
+    release.set()
+    assert done.wait(5)
+    assert not feed.running
+
+
+def test_shutdown_requires_inactive_ack(monkeypatch):
+    calls = []
+    client = SimpleNamespace(base_url="", tls_ca=None, auth_headers=dict)
+
+    def post(url, **kwargs):
+        calls.append(url.split("/")[-1])
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True, "active": True})
+
+    monkeypatch.setattr("cabin.vision.camera.httpx.post", post)
+    monkeypatch.setattr("cabin.vision.camera.POWER_RETRY_DELAY_S", 0)
+    cam = Camera(peripheral_client=client)
+    cam.start()
+    cam.flush_remote_power()
+    cam.stop()
+    assert cam.flush_remote_power() is False
+    assert calls == ["start", "stop", "stop", "stop"]

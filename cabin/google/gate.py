@@ -144,8 +144,16 @@ class Gate:
         title = str(card.get("title") or "").strip()
         action = str(card.get("action") or "")
         target = str(card.get("target") or "")
+        if action == "reply_email":
+            return f"Send a reply to {target} now? Say yes or no."
+        if action == "send_email":
+            return f"Send '{title}' to {target} now? Say yes or no."
         if action == "save_doc":
             return f"Save to your Drive as '{title}'? Say yes or no."
+        if action == "update_draft":
+            return f"Update the saved draft '{title}' without sending it? Say yes or no."
+        if action == "draft_email" and card.get("reply"):
+            return f"Save a reply draft to {target} about '{title}' without sending? Say yes or no."
         if action == "draft_email":
             return f"Create a Gmail draft '{title}'{' to ' + target if target else ''}? Say yes or no."
         who = [str(a) for a in card.get("attendees") or ()]

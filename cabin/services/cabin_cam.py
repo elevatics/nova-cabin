@@ -1,7 +1,6 @@
 """The Camera tab: a preview feed that runs only while the panel is open, and the scene-question chips.
 
-Preview frames are small JPEGs kept in RAM. The VLM never sees them: chips ask for a full-resolution frame from the
-engine's own camera path, as a background task, one at a time.
+Live scans use the preview JPEG as the reference for motion tracking. Single questions use the full camera frame.
 """
 from __future__ import annotations
 
@@ -15,10 +14,13 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import numpy as np
+from PIL import Image
 from PySide6.QtCore import Property, QObject, QSize, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtQuick import QQuickImageProvider
 
+from ..vision.scene_tracking import PreviewFaces, SceneTracker
 from ..vision.vlm import PARKED_MAX_KMH
 
 log = logging.getLogger("cabin_cam")
@@ -32,7 +34,11 @@ CAMERA_OFF_TEXT = "Camera is off"
 ANSWER_FAILED_TEXT = "Couldn't answer that"
 PARK_FIRST_TEXT = "Park to run a scene scan"
 
-SCENE_SCAN_QUESTION = "Describe what is in the cabin in one short sentence."
+SCENE_SCAN_QUESTION = (
+    "Describe the cabin in one short sentence. Box visible occupants, visible hands, pets and items separately. "
+    "Use driver or a passenger seat position only with clear visual evidence, otherwise person. "
+    "Use generic object labels. Never guess names, gender, age or emotions."
+)
 
 # chip key -> (label, scene question id, free text for the "free" id)
 CHIPS: dict[str, tuple[str, str, str | None]] = {
@@ -56,8 +62,6 @@ RemoteOpen = Callable[[], tuple[Callable[[], bytes | None], Callable[[], None]]]
 
 def _encode_local(frame: Any) -> bytes | None:
     """An RGB array as a preview-width JPEG; never upscaled."""
-    from PIL import Image
-
     with Image.fromarray(frame) as im:
         if im.width > PREVIEW_MAX_W:
             im = im.resize((PREVIEW_MAX_W, max(1, round(im.height * PREVIEW_MAX_W / im.width))))
@@ -84,6 +88,33 @@ class CabinCamFeed:
         self._seq = 0
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
+        self._scanning = False
+        self._seed = None
+        self._boxes = []
+        self._revision = 0
+        from ..vision.scene_tracking import ItemTrail
+        self._trail = ItemTrail()
+
+    def begin_scan(self):
+        with self._lock:
+            self._scanning = True
+
+    def track(self, jpeg: bytes | None, objects: list[dict]) -> None:
+        with self._lock:
+            self._revision += 1
+            if jpeg is None:
+                self._scanning = False
+                self._trail.reset()
+            self._seed = (jpeg, objects) if jpeg and objects else None
+            self._boxes = []
+
+    def trail(self):
+        with self._lock:
+            return self._trail.summary(time.monotonic())
+
+    def boxes(self) -> list[dict]:
+        with self._lock:
+            return self._boxes
 
     @property
     def running(self) -> bool:
@@ -123,9 +154,18 @@ class CabinCamFeed:
             if self._stop is not None:
                 self._stop.set()
             self._stop = None
+            self._scanning = False
+            self._seed = None
+            self._boxes = []
             self._frame = None
+            self._trail.reset()
             self._seq += 1
             self._stamps.clear()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2.0)
+            if not t.is_alive():
+                self._thread = None
 
     def _grab(self, remote: Callable[[], bytes | None] | None) -> bytes | None:
         camera = self._camera_fn()
@@ -137,6 +177,9 @@ class CabinCamFeed:
         return None if frame is None else _encode_local(frame)
 
     def _run(self, stop: threading.Event) -> None:
+        tracker = SceneTracker()
+        faces = PreviewFaces()
+        revision = -1
         remote: Callable[[], bytes | None] | None = None
         release: Callable[[], None] = _noop
         if self._remote_open is not None:
@@ -155,13 +198,28 @@ class CabinCamFeed:
                 with self._lock:
                     if stop.is_set():
                         return
+                    scanning = self._scanning
+                    seed, self._seed = self._seed, None
+                    if revision != self._revision or not jpg:
+                        tracker.reset()
+                        revision = self._revision
+                boxes = tracker.update(jpg, seed) if jpg else []
+                geometry = faces.detect(jpg) if scanning and jpg else []
+                with self._lock:
+                    if stop.is_set():
+                        return
+                    if revision == self._revision:
+                        self._boxes = boxes + geometry
+                        self._trail.update(boxes, time.monotonic())
                     self._frame = jpg
                     self._seq += 1
                     if jpg is not None:
                         self._stamps.append(time.monotonic())
                     else:
                         self._stamps.clear()
-                stop.wait(max(0.0, self._interval_s - (time.monotonic() - t0)))
+                        self._trail.reset()
+                if not jpg or not getattr(remote, "push", False):
+                    stop.wait(max(0.0, self._interval_s - (time.monotonic() - t0)))
         finally:
             try:
                 release()
@@ -187,16 +245,48 @@ def remote_cam_fetcher(cfg: Any) -> RemoteOpen | None:
     def open_fetcher() -> tuple[Callable[[], bytes | None], Callable[[], None]]:
         client = PeripheralClient.from_settings(cfg)
         loop = asyncio.new_event_loop()
+        stream = None
+        attempted = False
 
         def fetch() -> bytes | None:
+            nonlocal stream, attempted
+            if not attempted and getattr(cfg, "get", lambda *_: "")("CAMERA_PUSH", "on") == "on" and hasattr(client, "camera_socket"):
+                attempted = True
+                try:
+                    stream = client.camera_socket()
+                    stream.send('{"type":"start","preview":true}')
+                    if not isinstance(stream.recv(timeout=3), str):
+                        raise ValueError("Missing camera start response")
+                    fetch.push = True
+                except Exception:
+                    if stream is not None:
+                        stream.close()
+                    stream = None
+
+            if stream is not None:
+                try:
+                    data = stream.recv(timeout=2)
+                    if isinstance(data, bytes):
+                        return data
+                except Exception:
+                    stream.close()
+                    stream = None
+                    fetch.push = False
             return loop.run_until_complete(client.get_camera_frame(max_w=PREVIEW_MAX_W, q=PREVIEW_QUALITY)) or None
 
         def close() -> None:
+            if stream is not None:
+                try:
+                    stream.send('{"type":"stop"}')
+                except Exception:
+                    pass
+                stream.close()
             try:
                 loop.run_until_complete(client.aclose())
             finally:
                 loop.close()
 
+        fetch.push = False
         return fetch, close
 
     return open_fetcher
@@ -228,7 +318,8 @@ class CabinCamBridge(QObject):
     openChanged = Signal()
     busyChanged = Signal()
     answerChanged = Signal()
-    _resolved = Signal(str, str)
+    _resolved = Signal(int, str, str)
+    _partial = Signal(int, str, str)
 
     def __init__(self, feed: CabinCamFeed, *, spawn: Callable[[Awaitable], Any] | None,
                  vlm_fn: Callable[[], Any], frame_fn: Callable[[], Awaitable[Any]],
@@ -243,6 +334,10 @@ class CabinCamBridge(QObject):
         self._busy = False
         self._active = ""
         self._answer: dict[str, Any] = {}
+        self._generation = 0
+        self._pending = None
+        self._reference = None
+        self._partial.connect(self._on_partial)
         self._resolved.connect(self._on_resolved)
 
     def _g_open(self) -> bool:
@@ -273,11 +368,13 @@ class CabinCamBridge(QObject):
         if self._open:
             self._feed.open()
         else:
+            self.stopScan()
             self._feed.close()
         self.openChanged.emit()
 
     def shutdown(self) -> None:
         """Stop the preview feed; called before the engine is torn down."""
+        self.stopScan()
         self._feed.close()
         if self._open:
             self._open = False
@@ -291,13 +388,43 @@ class CabinCamBridge(QObject):
     def frameId(self) -> int:
         return self._feed.seq()
 
+    @Slot(result="QVariantList")
+    def trackedObjects(self) -> list[dict]:
+        return self._feed.boxes()
+
+    @Slot()
+    def stopScan(self) -> None:
+        self._generation += 1
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+        self._reference = None
+        self._feed.track(None, [])
+        self._set_busy(False)
+        self._answer = {}
+        self.answerChanged.emit()
+
+    @Slot()
+    def scan(self) -> None:
+        if not self._open or self._busy:
+            return
+        if float(self._speed_kmh_fn() or 0.0) >= PARKED_MAX_KMH:
+            self.stopScan()
+            return
+        jpeg = self._feed.latest()
+        if jpeg and 0 <= self._feed.stats()[1] < 750:
+            getattr(self._feed, "begin_scan", _noop)()
+            self._start("scene_scan", jpeg)
+
     @Slot(result="QVariantMap")
     def previewStats(self) -> dict:
         fps, age_ms = self._feed.stats()
-        return {"fps": round(fps, 1), "ageMs": age_ms}
+        return {"fps": round(fps, 1), "ageMs": age_ms, "trail": getattr(self._feed, "trail", list)()}
 
     def _set_answer(self, chip: str, text: str, objects: list[dict] | None = None,
                     latency_ms: int = 0) -> None:
+        if text.lstrip().startswith(("{", "[", "```", "<tool")):
+            text = ANSWER_FAILED_TEXT
         self._answer = {"chip": chip, "text": text, "summary": text, "objects": objects or [],
                         "latency_ms": int(latency_ms), "ts": time.strftime("%H:%M:%S") if latency_ms else ""}
         self.answerChanged.emit()
@@ -311,46 +438,68 @@ class CabinCamBridge(QObject):
 
     @Slot(str)
     def ask(self, key: str) -> None:
+        self._start(key, None)
+
+    def _start(self, key: str, reference: bytes | None) -> None:
         chip = CHIPS.get(key)
         if chip is None or self._busy or self._spawn is None:
             return
         label, qid, free_text = chip
+        if reference is not None:
+            free_text += " Include clearly visible personal items with simple labels and tight boxes. Do not guess."
         if qid == "free" and float(self._speed_kmh_fn() or 0.0) >= PARKED_MAX_KMH:
             self._set_answer(label, PARK_FIRST_TEXT)
             return
         self._active = key
+        self._generation += 1
+        self._reference = reference
+        if reference is None:
+            self._set_answer(label, "")
         self._set_busy(True)
+        task = self._run(self._generation, label, qid, free_text, reference)
         try:
-            self._spawn(self._run(label, qid, free_text))
+            self._pending = self._spawn(task)
         except Exception:
+            task.close()
             log.exception("could not start the scene question")
             self._set_busy(False)
 
-    async def _run(self, label: str, qid: str, free_text: str | None) -> None:
+    async def _run(self, generation: int, label: str, qid: str, free_text: str | None,
+                   reference: bytes | None) -> None:
         text, objects, latency_ms = ANSWER_FAILED_TEXT, [], 0
         try:
             vlm = self._vlm_fn()
-            frame = await self._frame_fn() if vlm is not None else None
+            if reference is not None:
+                with Image.open(io.BytesIO(reference)) as image:
+                    frame = np.asarray(image.convert("RGB"))
+            else:
+                frame = await self._frame_fn() if vlm is not None else None
             if vlm is None:
                 text = ANSWER_FAILED_TEXT
             elif frame is None:
                 text = CAMERA_OFF_TEXT
             else:
                 t0 = time.monotonic()
-                text, objects = await self._ask_best(vlm, frame, qid, free_text)
+                text, objects = await self._ask_best(
+                    vlm, frame, qid, free_text, lambda s: self._partial.emit(generation, label, s))
                 latency_ms = max(1, round((time.monotonic() - t0) * 1000))
         except Exception:
             log.exception("scene question failed")
             text, objects, latency_ms = ANSWER_FAILED_TEXT, [], 0
-        self._resolved.emit(label, json.dumps({"text": text, "objects": objects, "latency_ms": latency_ms}))
+        self._resolved.emit(generation, label, json.dumps({"text": text, "objects": objects, "latency_ms": latency_ms}))
 
-    async def _ask_best(self, vlm: Any, frame: Any, qid: str, free_text: str | None) -> tuple[str, list[dict]]:
+    async def _ask_best(self, vlm: Any, frame: Any, qid: str, free_text: str | None,
+                        on_summary: Callable[[str], None]) -> tuple[str, list[dict]]:
         """Structured answer when the backend supports it; otherwise (or when it fails) the plain text answer."""
         global _structured_unsupported
         structured = getattr(vlm, "ask_structured", None)
-        if structured is not None and not _structured_unsupported:
+        stream = getattr(vlm, "ask_structured_stream", None)
+        if (structured or stream) and not _structured_unsupported:
             try:
-                reply = await structured(frame, qid, free_text=free_text)
+                if stream:
+                    reply = await stream(frame, qid, free_text=free_text, on_summary=on_summary)
+                else:
+                    reply = await structured(frame, qid, free_text=free_text)
                 summary = str(reply.get("summary") or "")
                 if summary:
                     return summary, list(reply.get("objects") or [])
@@ -361,8 +510,19 @@ class CabinCamBridge(QObject):
                 log.info("structured scene answer unavailable, using plain text (%s)", type(exc).__name__)
         return (await vlm.ask(frame, qid, free_text=free_text)) or ANSWER_FAILED_TEXT, []
 
-    @Slot(str, str)
-    def _on_resolved(self, label: str, payload: str) -> None:
+    @Slot(int, str, str)
+    def _on_partial(self, generation: int, label: str, text: str) -> None:
+        if generation == self._generation and self._busy:
+            self._set_answer(label, text)
+
+    @Slot(int, str, str)
+    def _on_resolved(self, generation: int, label: str, payload: str) -> None:
+        if generation != self._generation:
+            return
         data = json.loads(payload)
+        self._pending = None
+        if self._reference is not None:
+            self._feed.track(self._reference, data["objects"])
+            self._reference = None
         self._set_answer(label, data["text"], data["objects"], data["latency_ms"])
         self._set_busy(False)

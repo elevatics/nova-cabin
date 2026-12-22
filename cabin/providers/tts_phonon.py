@@ -32,10 +32,12 @@ def model_cached() -> bool:
 class PhononTTS:
     label = "Phonon (on-device)"
 
-    def __init__(self, model=None, voice: str | None = None, duration_delta: float = -0.25) -> None:
+    def __init__(self, model=None, voice: str | None = None, duration_delta: float = -0.25,
+                 first_chunk_s: float | None = None) -> None:
         if model is None:
             from driveos.voice.tts import load_phonon
             model = load_phonon(duration_delta)
+        self._first_chunk_s = FIRST_CHUNK_S if first_chunk_s is None else max(0.0, first_chunk_s)
         self._model = model
         self.voice = voice or None
         self._lock = threading.Lock()
@@ -90,7 +92,7 @@ class PhononTTS:
         weights = [_weight(w) for w in words]
         done = 0
         elapsed = 0.0
-        first_min = int(TTS_SR * FIRST_CHUNK_S)
+        first_min = int(TTS_SR * self._first_chunk_s)
         lead: list[np.ndarray] = []
         lead_samples = 0
         primed = False

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from driveos.domain.models import GeoPoint
-from driveos.nav.geo import with_cumulative
+from driveos.nav.geo import point_at, with_cumulative
 from driveos.nav.guidance import (
     CueTracker,
     EtaRefresh,
@@ -30,11 +30,16 @@ class Nav:
     arrival: str
     road_name: str = ""
     active: bool = True
+    modifier: str = ""
+    turn_distance: str = ""
+    turn_points: tuple = ()
 
     def as_dict(self) -> dict:
         return {
             "active": self.active, "name": self.name, "address": self.address, "eta": self.eta,
             "duration": self.duration, "distance": self.distance, "next_maneuver": self.next_maneuver,
+            "maneuver": {"points": list(self.turn_points)},
+            "modifier": self.modifier, "turn_distance": self.turn_distance,
             "road_name": self.road_name, "lanes": self.lanes, "arrival": self.arrival,
         }
 
@@ -71,7 +76,7 @@ class NavAgent:
         self.eta_refresh.reset(self.clock())
         self.active = True
         nav = self._view(None)
-        self.engine.emit("nav", nav.as_dict())
+        self.engine.emit("nav", {**nav.as_dict(), "route_started": True})
         return nav
 
     async def stop(self) -> None:
@@ -135,6 +140,9 @@ class NavAgent:
         return Nav(
             name=getattr(dest, "name", ""), address=getattr(dest, "address", "") or "",
             eta=_eta(remaining_s), duration=_duration(remaining_s), distance=_distance(remaining_m, self.metric),
+            modifier=str(getattr(getattr(nxt, "maneuver", None), "modifier", "") or ""),
+            turn_points=_turn_points(route, nxt),
+            turn_distance=_distance(left, self.metric) if nxt else "",
             next_maneuver=instruction, lanes=lanes, arrival="", road_name=road_name)
 
 
@@ -154,6 +162,16 @@ def _now() -> float:
     return datetime.now().timestamp()
 
 
+def _turn_points(route, step) -> tuple:
+    """Follow the route through the next junction, clipping long approach segments."""
+    if step is None or not 0 < step.geometry_index < len(route.geometry) - 1:
+        return ()
+    turn = route.cumulative_m[step.geometry_index]
+    start, _, a = point_at(route, turn - 24)
+    end, _, b = point_at(route, turn + 18)
+    return tuple((p.lat, p.lon) for p in (start, *route.geometry[a + 1:b + 1], end))
+
+
 def _upcoming(route, along: float):
     n = len(route.cumulative_m)
     idx = 0
@@ -171,6 +189,8 @@ def _upcoming(route, along: float):
 def _distance(metres: float, metric: bool) -> str:
     if metric:
         return f"{metres / 1000:.1f} km" if metres >= 1000 else f"{metres:.0f} m"
+    if metres < 161:
+        return f"{metres / 0.3048:.0f} ft"
     miles = metres / 1609.344
     return f"{miles:.1f} mi"
 

@@ -39,7 +39,12 @@ OTP_LENGTH = 6
 APPROVE_RE = re.compile(
     r"^(?:yes|yeah|yep|ok|okay|sure|approve|confirm|go ahead|pay|pay now|do it|approve it|approve payment|"
     r"confirm payment|yes please|please do|approve with voice(?: id)?|use voice(?: id)?|voice id)$")
-FACE_RE = re.compile(r"^(?:approve with face(?: id)?|use (?:my )?face(?: id)?|face id|face|pay with face(?: id)?)$")
+FACE_RE = re.compile(
+    r"^(?:(?:ok|okay|yes|yeah|sure|please|now|so|um|uh|hey|nova|go ahead(?: and)?|can you|could you) )*"
+    r"(?:(?:approve|confirm|pay)(?: (?:the )?(?:payment|it))? (?:with|using) |use )?"
+    r"(?:my )?face(?: ?i ?d)?(?: please)?$"
+)
+FACE_REQUEST_RE = re.compile(r"\b(?:face ?i ?d|(?:with|using|use) (?:my )?face)\b")
 CANCEL_RE = re.compile(
     r"^(?:cancel|cancel (?:it|that|checkout|the order|the payment|payment|my order)|never ?mind|stop|forget it|"
     r"don'?t pay|abort|no|nope|no thanks)$")
@@ -580,10 +585,9 @@ class Payment:
     # approval ----------------------------------------------------------------
     def start_approval(self, method: str) -> bool:
         co = self.co
-        if co is None:
+        if co is None or co.closed or co.stage in ("done", "closed"):
             return False
-        if (co.task is not None and not co.task.done()) or co.stage in ("verifying", "capturing", "done") \
-                or co.closed:
+        if (co.task is not None and not co.task.done()) or co.stage in ("verifying", "otp", "capturing"):
             asyncio.ensure_future(self.say("I'm already checking. One moment."))
             return True
         co.task = asyncio.ensure_future(self._verify(co, method))
@@ -1030,6 +1034,10 @@ class Payment:
         t = normalise(text)
         if self._drive and time.monotonic() - self._drive_at > DRIVE_ASK_TTL_S:
             self._drive = None
+        face = FACE_RE.fullmatch(t)
+        if self.co is None and face:
+            await self.say("There is no payment awaiting approval.")
+            return True
         if self.co is None and self._drive:
             reply = drive_reply(t)
             if reply == "yes":
@@ -1063,14 +1071,18 @@ class Payment:
         if CANCEL_RE.match(t):
             await self._close(co)
             return True
+        if face:
+            if not self.start_approval("face"):
+                await self.say("There is no payment awaiting approval.")
+            return True
+        if FACE_REQUEST_RE.search(t):
+            await self.say("I didn't start a new check. To approve, say approve with Face ID.")
+            return True
         if co.stage in ("verifying", "otp", "capturing"):
-            if APPROVE_RE.match(t) or FACE_RE.match(t):
+            if APPROVE_RE.match(t):
                 await self.say("I'm already checking. One moment.")
                 return True
             return False
-        if FACE_RE.match(t):
-            self.start_approval("face")
-            return True
         if APPROVE_RE.match(t):
             self.start_approval("voice")
             return True

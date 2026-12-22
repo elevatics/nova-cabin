@@ -206,8 +206,7 @@ class Shop:
 
     # ── places ───────────────────────────────────────────────
     def _view(self, m: dict[str, Any], used: set[str]) -> PlaceView:
-        h = int(hashlib.sha1(m["id"].encode()).hexdigest()[8:12], 16)
-        rating = m.get("rating") or round(4.0 + (h % 10) / 10, 1)
+        rating = m.get("rating") or 0.0
         loc = m["location"]
         return PlaceView(
             id=m["id"], name=m["name"], address=m["address"], category=m["tags"][0], tags=list(m["tags"]),
