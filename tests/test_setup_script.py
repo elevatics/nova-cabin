@@ -243,3 +243,12 @@ def test_demo_host_check_and_later_pairing(tmp_path):
     assert re.findall(r"STEP (\w+):", pair.stdout) == ["pair", "summary", "check"]
     assert "--source local" in pair.stdout and "--no-frame" in pair.stdout
     assert _dry(tmp_path, "--demo", "--pair-only", env={"PI_TARGET": ""}).returncode == 2
+
+
+def test_thor_demo_auto_installs_jetson_onnxruntime_gpu_and_links_driveos_models():
+    text = SETUP.read_text()
+    assert 'elif [[ "$profile" == demo && "$(uname -m)" == aarch64 ]]; then' in text
+    assert 'https://pypi.jetson-ai-lab.io/sbsa/cu130/+simple' in text
+    assert 'onnxruntime-gpu==1.24.0' in text
+    assert 'default_driveos="${XDG_DATA_HOME:-$HOME/.local/share}/drive-os/models"' in text
+    assert 'ln -s "$entry" "$MODELS/$base"' in text

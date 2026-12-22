@@ -492,6 +492,15 @@ step_models() {
   if [[ "$need_cmd" == 1 ]]; then
     if [[ -x "$VENV/bin/driveos" ]]; then
       "$VENV/bin/driveos" fetch-models || warn "driveos fetch-models reported failures"
+      local default_driveos="${XDG_DATA_HOME:-$HOME/.local/share}/drive-os/models"
+      if [[ "$MODELS" != "$default_driveos" && -d "$default_driveos" ]]; then
+        local entry base
+        for entry in "$default_driveos"/*; do
+          [[ -e "$entry" ]] || continue
+          base="$(basename "$entry")"
+          [[ -e "$MODELS/$base" || -L "$MODELS/$base" ]] || ln -s "$entry" "$MODELS/$base"
+        done
+      fi
     else
       bad "driveos is not installed in $VENV; cannot fetch Parakeet, Phonon and biometric models"
     fi
@@ -802,6 +811,15 @@ step_inference() {
   step inference "accelerator dependencies and engine cache"
   if [[ -n "${NOVA_GPU_REQUIREMENTS:-}" ]]; then
     pip_install --require-hashes -r "$NOVA_GPU_REQUIREMENTS"
+  elif [[ "$profile" == demo && "$(uname -m)" == aarch64 ]]; then
+    local ort_idx="${JETSON_WHEEL_INDEX:-https://pypi.jetson-ai-lab.io/sbsa/cu130/+simple}"
+    local ort_pkg="${THOR_ORT_GPU_PKG:-onnxruntime-gpu==1.24.0}"
+    if [[ "$DRY" == 1 ]]; then
+      pip_install --extra-index-url "$ort_idx" "$ort_pkg"
+    elif ! "$VENV/bin/python" -c 'import onnxruntime as ort, sys; p=ort.get_available_providers(); sys.exit(0 if any(x in p for x in ("CUDAExecutionProvider", "TensorrtExecutionProvider")) else 1)' >/dev/null 2>&1; then
+      say "  installing Jetson GPU ONNX Runtime ($ort_pkg)"
+      pip_install --extra-index-url "$ort_idx" "$ort_pkg" || bad "Failed to install $ort_pkg from $ort_idx"
+    fi
   fi
   run bash scripts/thor_setup.sh check || bad "Verify TRT_PYTHON, ASR_PYTHON and GPU runtime wheels"
   if [[ "$DRY" != 1 ]]; then
